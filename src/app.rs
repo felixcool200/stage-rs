@@ -2,8 +2,8 @@ use crate::clipboard::copy_to_clipboard;
 use crate::conflict::parse_conflicts;
 use crate::git::{
     self, BlameLine, BranchEntry, DiffLine, FileEntry, FileStatus, GitRepo, Hunk, LogEntry,
-    StashEntry,
 };
+use crate::overlays::stash_list::{StashListOutcome, StashListState};
 use crate::syntax::Highlighter;
 use crate::theme::Theme;
 use color_eyre::Result;
@@ -122,10 +122,7 @@ pub enum Overlay {
         selected: usize,
         scroll: usize,
     },
-    StashList {
-        entries: Vec<StashEntry>,
-        selected: usize,
-    },
+    StashList(StashListState),
     BranchList {
         entries: Vec<BranchEntry>,
         selected: usize,
@@ -1183,92 +1180,79 @@ impl App {
     }
 
     fn handle_open_stash_list(&mut self) {
-        match self.repo.stash_list() {
-            Ok(entries) => {
-                if entries.is_empty() {
-                    self.status_message = Some("No stashes".into());
-                } else {
-                    self.overlay = Overlay::StashList {
-                        entries,
-                        selected: 0,
-                    };
-                }
-            }
-            Err(e) => {
-                self.status_message = Some(format!("Stash list failed: {e}"));
-            }
+        match StashListState::open(&mut self.repo) {
+            Ok(Some(state)) => self.overlay = Overlay::StashList(state),
+            Ok(None) => self.status_message = Some("No stashes".into()),
+            Err(e) => self.status_message = Some(format!("Stash list failed: {e}")),
         }
     }
 
     fn handle_stash_pop(&mut self) -> Result<()> {
-        if let Overlay::StashList { entries, selected } = &self.overlay {
-            let idx = entries.get(*selected).map(|e| e.index);
-            if let Some(idx) = idx {
-                let sel = *selected;
-                self.overlay = Overlay::None;
-                match self.repo.stash_pop(idx) {
-                    Ok(()) => {
-                        self.status_message = Some(format!("Popped stash@{{{sel}}}"));
-                        self.refresh()?;
-                        self.load_selected_diff()?;
-                    }
-                    Err(e) => {
-                        self.status_message = Some(format!("Stash pop failed: {e}"));
-                    }
-                }
-            }
-        }
-        Ok(())
+        let outcome = match &mut self.overlay {
+            Overlay::StashList(state) => state.pop(&mut self.repo),
+            _ => return Ok(()),
+        };
+        self.apply_stash_outcome(outcome)
     }
 
     fn handle_stash_apply(&mut self) -> Result<()> {
-        if let Overlay::StashList {
-            entries, selected, ..
-        } = &self.overlay
-        {
-            let idx = entries.get(*selected).map(|e| e.index);
-            if let Some(idx) = idx {
-                let sel = *selected;
-                match self.repo.stash_apply(idx) {
-                    Ok(()) => {
-                        self.status_message = Some(format!("Applied stash@{{{sel}}}"));
-                        self.refresh()?;
-                        self.load_selected_diff()?;
-                    }
-                    Err(e) => {
-                        self.status_message = Some(format!("Stash apply failed: {e}"));
-                    }
+        let outcome = match &mut self.overlay {
+            Overlay::StashList(state) => state.apply(&mut self.repo),
+            _ => return Ok(()),
+        };
+        self.apply_stash_outcome(outcome)
+    }
+
+    fn handle_stash_drop(&mut self) -> Result<()> {
+        let result = match &mut self.overlay {
+            Overlay::StashList(state) => state.drop_selected(&mut self.repo),
+            _ => return Ok(()),
+        };
+        match result {
+            Ok(outcome) => self.apply_stash_outcome(outcome),
+            Err(e) => {
+                // Drop succeeded but the post-drop re-list failed. Old code
+                // swallowed this at src/app.rs:1256 (pre-extraction); surface
+                // both halves of what happened so the user can tell the drop
+                // landed.
+                self.overlay = Overlay::None;
+                self.status_message = Some(format!("Dropped stash, but re-list failed: {e}"));
+                Ok(())
+            }
+        }
+    }
+
+    /// Apply a stash-list outcome to App state. Each variant carries an
+    /// explicit `refresh` flag (when present) so the caller doesn't refresh
+    /// on error paths that left the workdir untouched.
+    fn apply_stash_outcome(&mut self, outcome: StashListOutcome) -> Result<()> {
+        match outcome {
+            StashListOutcome::Stay { status, refresh } => {
+                if let Some(s) = status {
+                    self.status_message = Some(s);
                 }
+                if refresh {
+                    self.refresh_and_reload_diff()?;
+                }
+            }
+            StashListOutcome::Close { status, refresh } => {
+                self.overlay = Overlay::None;
+                self.status_message = Some(status);
+                if refresh {
+                    self.refresh_and_reload_diff()?;
+                }
+            }
+            StashListOutcome::Reopen { state, status } => {
+                self.overlay = Overlay::StashList(state);
+                self.status_message = Some(status);
             }
         }
         Ok(())
     }
 
-    fn handle_stash_drop(&mut self) -> Result<()> {
-        if let Overlay::StashList { entries, selected } = &self.overlay {
-            let idx = entries.get(*selected).map(|e| e.index);
-            let sel = *selected;
-            if let Some(idx) = idx {
-                self.overlay = Overlay::None;
-                match self.repo.stash_drop(idx) {
-                    Ok(()) => {
-                        self.status_message = Some(format!("Dropped stash@{{{sel}}}"));
-                        if let Ok(new_entries) = self.repo.stash_list() {
-                            if !new_entries.is_empty() {
-                                self.overlay = Overlay::StashList {
-                                    selected: sel.min(new_entries.len().saturating_sub(1)),
-                                    entries: new_entries,
-                                };
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        self.status_message = Some(format!("Stash drop failed: {e}"));
-                    }
-                }
-            }
-        }
-        Ok(())
+    fn refresh_and_reload_diff(&mut self) -> Result<()> {
+        self.refresh()?;
+        self.load_selected_diff()
     }
 
     // ── Commit / Log handlers ────────────────────────────────────────────────
@@ -1760,10 +1744,8 @@ impl App {
                 input.move_up();
                 return Ok(());
             }
-            Overlay::StashList { selected, .. } => {
-                if *selected > 0 {
-                    *selected -= 1;
-                }
+            Overlay::StashList(state) => {
+                state.move_up();
                 return Ok(());
             }
             Overlay::BranchList {
@@ -1860,10 +1842,8 @@ impl App {
                 input.move_down();
                 return Ok(());
             }
-            Overlay::StashList { entries, selected } => {
-                if *selected < entries.len().saturating_sub(1) {
-                    *selected += 1;
-                }
+            Overlay::StashList(state) => {
+                state.move_down();
                 return Ok(());
             }
             Overlay::BranchList {
@@ -2897,5 +2877,40 @@ end";
         assert_eq!(app.file_filter, Some(String::new()));
         app.update(Message::ClearFilter).unwrap();
         assert!(app.file_filter.is_none());
+    }
+
+    #[test]
+    fn test_update_stash_save_then_pop_round_trip() {
+        // End-to-end smoke test of the stash overlay delegation through
+        // App::update. Substitutes for the manual TUI check from the plan
+        // when a terminal isn't available. Uses an untracked file to dodge
+        // a libgit2 race when write + stash on a tracked file land in the
+        // same mtime second — see overlays::stash_list::tests::make_stash
+        // for the diagnostic data behind this choice.
+        let tr = crate::git::test_helpers::TestRepo::with_initial_commit();
+        tr.write_file("scratch.txt", "stashed\n");
+        let mut app = App::new(&tr.path_str()).unwrap();
+
+        // Save a stash; the untracked file should be removed from the workdir.
+        app.update(Message::StashSave).unwrap();
+        assert!(app
+            .status_message
+            .as_ref()
+            .is_some_and(|s| s.contains("Stashed")));
+        assert!(!tr.workdir().join("scratch.txt").exists());
+
+        // Open the stash list overlay; should land in Overlay::StashList(_).
+        app.update(Message::OpenStashList).unwrap();
+        assert!(matches!(app.overlay, Overlay::StashList(_)));
+
+        // Pop closes the overlay and restores the stashed file.
+        app.update(Message::StashPop).unwrap();
+        assert!(matches!(app.overlay, Overlay::None));
+        let content = std::fs::read_to_string(tr.workdir().join("scratch.txt")).unwrap();
+        assert_eq!(content, "stashed\n");
+        assert!(app
+            .status_message
+            .as_ref()
+            .is_some_and(|s| s.contains("Popped")));
     }
 }

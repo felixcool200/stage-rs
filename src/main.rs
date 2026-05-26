@@ -4,6 +4,7 @@ mod conflict;
 mod event;
 mod git;
 mod keymap;
+mod overlays;
 mod syntax;
 mod text_input;
 mod theme;

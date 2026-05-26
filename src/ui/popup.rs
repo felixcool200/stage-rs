@@ -31,8 +31,8 @@ pub fn render(app: &App, frame: &mut Frame) {
         } => {
             render_git_log(frame, entries, *selected, *scroll, theme);
         }
-        Overlay::StashList { entries, selected } => {
-            render_stash_list(frame, entries, *selected, theme);
+        Overlay::StashList(state) => {
+            crate::overlays::stash_list::render(state, theme, frame);
         }
         Overlay::BranchList {
             entries,
@@ -59,7 +59,7 @@ pub fn render(app: &App, frame: &mut Frame) {
 }
 
 fn render_confirm(frame: &mut Frame, message: &str, theme: &Theme) {
-    let area = centered_rect(50, 20, frame.area());
+    let area = super::centered_rect(50, 20, frame.area());
     frame.render_widget(Clear, area);
 
     let block = Block::default()
@@ -84,7 +84,7 @@ fn render_confirm(frame: &mut Frame, message: &str, theme: &Theme) {
 }
 
 fn render_dirty_checkout(frame: &mut Frame, branch: &str, has_conflicts: bool, theme: &Theme) {
-    let area = centered_rect(50, 25, frame.area());
+    let area = super::centered_rect(50, 25, frame.area());
     frame.render_widget(Clear, area);
 
     let block = Block::default()
@@ -121,7 +121,7 @@ fn render_commit_input(
     amend: bool,
     theme: &Theme,
 ) {
-    let area = centered_rect(60, 50, frame.area());
+    let area = super::centered_rect(60, 50, frame.area());
     frame.render_widget(Clear, area);
 
     let title = if amend {
@@ -195,7 +195,7 @@ fn render_git_log(
     _scroll: usize,
     theme: &Theme,
 ) {
-    let area = centered_rect(80, 70, frame.area());
+    let area = super::centered_rect(80, 70, frame.area());
     frame.render_widget(Clear, area);
 
     let block = Block::default()
@@ -247,7 +247,7 @@ fn render_branch_list(
     creating: Option<&str>,
     theme: &Theme,
 ) {
-    let area = centered_rect(60, 60, frame.area());
+    let area = super::centered_rect(60, 60, frame.area());
     frame.render_widget(Clear, area);
 
     let title: Line = if creating.is_some() {
@@ -345,7 +345,7 @@ fn render_commit_detail(app: &App, frame: &mut Frame) {
     let log_total = log_entries.len();
     let log_index = *log_selected;
 
-    let area = centered_rect(85, 80, frame.area());
+    let area = super::centered_rect(85, 80, frame.area());
     frame.render_widget(Clear, area);
 
     let refs_str = if refs.is_empty() {
@@ -468,7 +468,7 @@ fn render_rebase(
     selected: usize,
     theme: &Theme,
 ) {
-    let area = centered_rect(75, 60, frame.area());
+    let area = super::centered_rect(75, 60, frame.area());
     frame.render_widget(Clear, area);
 
     let mut title_spans = vec![Span::from(" Interactive Rebase ")];
@@ -497,51 +497,6 @@ fn render_rebase(
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(format!("{} ", e.hash), Style::default().fg(theme.yellow)),
-                Span::styled(&e.message, Style::default().fg(theme.fg)),
-            ]))
-        })
-        .collect();
-
-    let list = List::new(items).block(block).highlight_style(
-        Style::default()
-            .bg(theme.fg_dim)
-            .add_modifier(Modifier::BOLD),
-    );
-
-    let mut state = ListState::default();
-    state.select(Some(selected));
-    frame.render_stateful_widget(list, area, &mut state);
-}
-
-fn render_stash_list(
-    frame: &mut Frame,
-    entries: &[crate::git::StashEntry],
-    selected: usize,
-    theme: &Theme,
-) {
-    let area = centered_rect(70, 50, frame.area());
-    frame.render_widget(Clear, area);
-
-    let mut title_spans = vec![Span::from(format!(" Stashes ({}) ", entries.len()))];
-    title_spans.extend(keymap::hint_line(InputContext::StashList, theme).spans);
-    title_spans.push(Span::from(" "));
-
-    let block = Block::default()
-        .title(Line::from(title_spans))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.magenta))
-        .style(Style::default().bg(theme.bg));
-
-    let items: Vec<ListItem> = entries
-        .iter()
-        .map(|e| {
-            ListItem::new(Line::from(vec![
-                Span::styled(
-                    format!("stash@{{{}}} ", e.index),
-                    Style::default()
-                        .fg(theme.yellow)
-                        .add_modifier(Modifier::BOLD),
-                ),
                 Span::styled(&e.message, Style::default().fg(theme.fg)),
             ]))
         })
@@ -604,23 +559,4 @@ fn render_which_key(frame: &mut Frame, entries: &[WhichKeyEntry], theme: &Theme)
 
     let paragraph = Paragraph::new(lines);
     frame.render_widget(paragraph, inner);
-}
-
-/// Create a centered rectangle with the given percentage of width and height.
-fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-    let [_, v_center, _] = Layout::vertical([
-        Constraint::Percentage((100 - percent_y) / 2),
-        Constraint::Percentage(percent_y),
-        Constraint::Percentage((100 - percent_y) / 2),
-    ])
-    .areas(area);
-
-    let [_, h_center, _] = Layout::horizontal([
-        Constraint::Percentage((100 - percent_x) / 2),
-        Constraint::Percentage(percent_x),
-        Constraint::Percentage((100 - percent_x) / 2),
-    ])
-    .areas(v_center);
-
-    h_center
 }

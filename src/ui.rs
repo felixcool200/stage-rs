@@ -5,10 +5,30 @@ mod popup;
 mod status_bar;
 
 use crate::app::App;
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::widgets::{Block, Clear};
 use ratatui::Frame;
+
+/// Centred popup rect, sized as a percentage of the parent area.
+/// Used by overlay renderers in `ui::popup` and `crate::overlays::*`.
+pub(crate) fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let [_, v_center, _] = Layout::vertical([
+        Constraint::Percentage((100 - percent_y) / 2),
+        Constraint::Percentage(percent_y),
+        Constraint::Percentage((100 - percent_y) / 2),
+    ])
+    .areas(area);
+
+    let [_, h_center, _] = Layout::horizontal([
+        Constraint::Percentage((100 - percent_x) / 2),
+        Constraint::Percentage(percent_x),
+        Constraint::Percentage((100 - percent_x) / 2),
+    ])
+    .areas(v_center);
+
+    h_center
+}
 
 pub fn render(app: &App, frame: &mut Frame) {
     // Clear entire frame to avoid stale overlay artifacts

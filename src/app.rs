@@ -1586,8 +1586,7 @@ impl App {
                         } else {
                             unreachable!()
                         };
-                        let viewport =
-                            (self.term_height * 80 / 100).saturating_sub(2);
+                        let viewport = (self.term_height * 80 / 100).saturating_sub(2);
                         let offset = viewport / 3;
                         let initial_scroll = result
                             .hunks
@@ -1645,8 +1644,7 @@ impl App {
                     } else {
                         unreachable!()
                     };
-                    let viewport =
-                        (self.term_height * 80 / 100).saturating_sub(2);
+                    let viewport = (self.term_height * 80 / 100).saturating_sub(2);
                     let offset = viewport / 3;
                     let initial_scroll = result
                         .hunks
@@ -2211,9 +2209,7 @@ impl App {
             0
         } else {
             let full_path = self.repo.workdir().join(path);
-            std::fs::metadata(&full_path)
-                .map(|m| m.len())
-                .unwrap_or(0)
+            std::fs::metadata(&full_path).map(|m| m.len()).unwrap_or(0)
         }
     }
 
@@ -2292,14 +2288,12 @@ impl App {
                     let prev_h_scroll = prev.map(|ds| ds.h_scroll).unwrap_or(0);
                     let prev_scroll = prev.map(|ds| ds.scroll);
                     let offset = prev_viewport / 3;
-                    let scroll = prev_scroll
-                        .map(|s| s.min(max_scroll))
-                        .unwrap_or_else(|| {
-                            hunks
-                                .get(prev_hunk)
-                                .map(|h| h.display_start.saturating_sub(offset))
-                                .unwrap_or(0)
-                        });
+                    let scroll = prev_scroll.map(|s| s.min(max_scroll)).unwrap_or_else(|| {
+                        hunks
+                            .get(prev_hunk)
+                            .map(|h| h.display_start.saturating_sub(offset))
+                            .unwrap_or(0)
+                    });
                     let prev_saved = prev.and_then(|ds| ds.saved_line_selection.clone());
                     self.diff_state = Some(DiffState {
                         file_path: path,

@@ -231,8 +231,7 @@ mod tests {
                 < FileStatus::Staged(ChangeKind::Modified).sort_key()
         );
         assert!(
-            FileStatus::Staged(ChangeKind::Modified).sort_key()
-                < FileStatus::Untracked.sort_key()
+            FileStatus::Staged(ChangeKind::Modified).sort_key() < FileStatus::Untracked.sort_key()
         );
     }
 

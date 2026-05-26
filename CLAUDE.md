@@ -8,8 +8,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 cargo build                        # Debug build
 cargo run                          # Build and run
 cargo run -- /path/to/repo         # Run against specific repo
-cargo test                         # Run all tests (7 tests in src/git/diff.rs)
+cargo test                         # Run all tests
 cargo test test_apply_hunk         # Run tests matching name pattern
+cargo test -- --nocapture          # Show println!/dbg! output
 cargo clippy                       # Lint
 cargo fmt                          # Format
 ```
@@ -34,12 +35,16 @@ When a modal overlay is active, key routing bypasses the normal keymap and goes 
 
 ### Key modules
 
-- **`app.rs`** — Central state (`App` struct), `Message` enum, `Overlay` enum for modal popups, `DiffState` for diff navigation, `TextInput` for commit message editing, `ConflictState` for merge resolution. This is the largest file and the heart of the app.
-- **`git/`** — All git2 interactions behind `GitRepo` wrapper. `diff.rs` contains the diff computation engine using the `similar` crate plus hunk/line-level staging logic. `operations.rs` has stage/unstage/commit/stash/branch/remote operations. `log.rs` has commit log, blame, and commit diff. All unit tests live in `diff.rs`.
+- **`app.rs`** — Central state (`App` struct), `Message` enum, `Overlay` enum for modal popups, `DiffState` for diff navigation. Holds `TextInput` (defined in `text_input.rs`) for commit-message editing and `ConflictState` (defined in `conflict.rs`) for merge resolution. This is the largest file and the heart of the app.
+- **`git/`** — All git2 interactions behind a `GitRepo` wrapper. `diff.rs` contains the diff computation engine using the `similar` crate plus hunk/line-level staging logic. `operations.rs` has stage/unstage/commit/stash/branch/remote operations. `log.rs` has commit log, blame, and commit diff. `status.rs` builds the file list. `test_helpers.rs` (cfg(test) only) provides the `TestRepo` fixture used across the suite.
 - **`keymap.rs`** — Table-driven key resolution with `InputContext` (FileList, DiffHunkNav, DiffLineNav) determining which bindings are active. Vim and Helix keymaps share navigation but differ in selection semantics.
 - **`ui/`** — Pure rendering. Two-panel layout: file list (30 cols fixed) + side-by-side diff (50/50 split). Overlays render on top via `popup.rs`. `diff_view.rs` handles conflict resolver and blame annotations.
 - **`theme.rs`** — Color theme system (default, Dracula). `Theme` struct defines all palette colors, diff backgrounds, and conflict colors.
 - **`syntax.rs`** — Syntax highlighting via syntect. `Highlighter` wraps syntect and produces ratatui `Span`s with per-line coloring.
+
+### Testing
+
+Tests live in `#[cfg(test)] mod tests` blocks beside the code they exercise. Unit tests on pure functions live in `git/diff.rs`, `keymap.rs`, and `syntax.rs`. Integration tests in `git/operations.rs`, `git/status.rs`, `git/log.rs`, and `app.rs` drive a real `git2::Repository` via `git/test_helpers.rs::TestRepo` — a `tempfile::TempDir` + `Repository::init` with user config preset. Use `TestRepo::with_initial_commit()` when a test needs an existing HEAD; use `TestRepo::new()` for tests that exercise the initial-commit path. The TUI rendering layer (`ui/`), conflict parser (`conflict.rs`), and `text_input.rs` currently have no tests.
 
 ### Partial staging flow
 

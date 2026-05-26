@@ -106,3 +106,138 @@ pub fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
         .map(|(i, _)| i)
         .unwrap_or(s.len())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_new_empty_string_has_one_empty_line() {
+        let t = TextInput::new("");
+        assert_eq!(t.lines, vec![String::new()]);
+        assert_eq!(t.cursor_row, 0);
+        assert_eq!(t.cursor_col, 0);
+    }
+
+    #[test]
+    fn test_new_multiline_starts_at_end() {
+        let t = TextInput::new("first\nsecond");
+        assert_eq!(t.lines, vec!["first".to_string(), "second".to_string()]);
+        assert_eq!(t.cursor_row, 1);
+        assert_eq!(t.cursor_col, 6);
+    }
+
+    #[test]
+    fn test_backspace_at_origin_is_a_noop() {
+        let mut t = TextInput::new("");
+        t.backspace();
+        assert_eq!(t.lines, vec![String::new()]);
+        assert_eq!(t.cursor_row, 0);
+        assert_eq!(t.cursor_col, 0);
+    }
+
+    #[test]
+    fn test_backspace_at_column_zero_joins_with_previous_line() {
+        let mut t = TextInput::new("first\nsecond");
+        t.cursor_row = 1;
+        t.cursor_col = 0;
+        t.backspace();
+        assert_eq!(t.lines, vec!["firstsecond".to_string()]);
+        assert_eq!(t.cursor_row, 0);
+        assert_eq!(t.cursor_col, 5);
+    }
+
+    #[test]
+    fn test_backspace_multibyte_char_preserves_utf8_boundaries() {
+        // 'é' is 2 bytes, '🦀' is 4 bytes; cursor_col is char-indexed.
+        let mut t = TextInput::new("");
+        t.insert_char('é');
+        t.insert_char('🦀');
+        assert_eq!(t.lines[0], "é🦀");
+        assert_eq!(t.cursor_col, 2);
+        t.backspace();
+        assert_eq!(t.lines[0], "é");
+        assert_eq!(t.cursor_col, 1);
+        t.backspace();
+        assert_eq!(t.lines[0], "");
+        assert_eq!(t.cursor_col, 0);
+    }
+
+    #[test]
+    fn test_insert_newline_splits_line() {
+        let mut t = TextInput::new("helloworld");
+        t.cursor_col = 5;
+        t.insert_newline();
+        assert_eq!(t.lines, vec!["hello".to_string(), "world".to_string()]);
+        assert_eq!(t.cursor_row, 1);
+        assert_eq!(t.cursor_col, 0);
+    }
+
+    #[test]
+    fn test_move_left_and_right_clamp_at_edges() {
+        let mut t = TextInput::new("abc");
+        t.cursor_col = 0;
+        t.move_left();
+        assert_eq!(t.cursor_col, 0);
+        t.cursor_col = 3;
+        t.move_right();
+        assert_eq!(t.cursor_col, 3);
+    }
+
+    #[test]
+    fn test_move_up_from_first_row_is_a_noop() {
+        let mut t = TextInput::new("only");
+        t.move_up();
+        assert_eq!(t.cursor_row, 0);
+    }
+
+    #[test]
+    fn test_move_down_from_last_row_is_a_noop() {
+        let mut t = TextInput::new("only");
+        t.move_down();
+        assert_eq!(t.cursor_row, 0);
+    }
+
+    #[test]
+    fn test_move_up_clamps_cursor_col_to_shorter_line() {
+        let mut t = TextInput::new("short\nmuch longer line");
+        t.cursor_row = 1;
+        t.cursor_col = 15;
+        t.move_up();
+        assert_eq!(t.cursor_row, 0);
+        assert_eq!(t.cursor_col, 5);
+    }
+
+    #[test]
+    fn test_is_empty_treats_whitespace_as_empty() {
+        let t = TextInput::new("   \n\t  ");
+        assert!(t.is_empty());
+    }
+
+    #[test]
+    fn test_is_empty_false_for_real_content() {
+        let t = TextInput::new("hello");
+        assert!(!t.is_empty());
+    }
+
+    #[test]
+    fn test_display_joins_lines_with_newlines() {
+        let t = TextInput::new("a\nb\nc");
+        assert_eq!(t.to_string(), "a\nb\nc");
+    }
+
+    #[test]
+    fn test_char_to_byte_idx_past_end_returns_string_len() {
+        assert_eq!(char_to_byte_idx("abc", 5), 3);
+        assert_eq!(char_to_byte_idx("é", 5), 2);
+    }
+
+    #[test]
+    fn test_char_to_byte_idx_for_multibyte_chars() {
+        // "é🦀b" — 2 + 4 + 1 = 7 bytes, 3 chars
+        let s = "é🦀b";
+        assert_eq!(char_to_byte_idx(s, 0), 0);
+        assert_eq!(char_to_byte_idx(s, 1), 2);
+        assert_eq!(char_to_byte_idx(s, 2), 6);
+    }
+}

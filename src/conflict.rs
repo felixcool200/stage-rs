@@ -104,3 +104,84 @@ pub fn parse_conflicts(content: &str) -> Option<ParsedConflicts> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_empty_input_returns_none() {
+        assert!(parse_conflicts("").is_none());
+    }
+
+    #[test]
+    fn test_parse_no_markers_returns_none() {
+        assert!(parse_conflicts("just a normal file\nno markers here\n").is_none());
+    }
+
+    #[test]
+    fn test_parse_single_conflict_extracts_branch_names() {
+        let content =
+            "before\n<<<<<<< HEAD\nours line\n=======\ntheirs line\n>>>>>>> feature-x\nafter\n";
+        let parsed = parse_conflicts(content).expect("should parse");
+        assert_eq!(parsed.prefix, vec!["before".to_string()]);
+        assert_eq!(parsed.sections.len(), 1);
+        assert_eq!(parsed.sections[0].ours, vec!["ours line".to_string()]);
+        assert_eq!(parsed.sections[0].theirs, vec!["theirs line".to_string()]);
+        assert_eq!(parsed.sections[0].suffix, vec!["after".to_string()]);
+        assert_eq!(parsed.left_name, "HEAD");
+        assert_eq!(parsed.right_name, "feature-x");
+    }
+
+    #[test]
+    fn test_parse_initial_resolution_is_unresolved() {
+        let content = "<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> branch\n";
+        let parsed = parse_conflicts(content).expect("should parse");
+        assert_eq!(
+            parsed.sections[0].resolution,
+            ConflictResolution::Unresolved
+        );
+    }
+
+    #[test]
+    fn test_parse_bare_markers_fall_back_to_default_names() {
+        let content = "<<<<<<<\nA\n=======\nB\n>>>>>>>\n";
+        let parsed = parse_conflicts(content).expect("should parse");
+        assert_eq!(parsed.left_name, "left");
+        assert_eq!(parsed.right_name, "right");
+    }
+
+    #[test]
+    fn test_parse_multiple_conflicts_attach_suffix_to_section() {
+        let content = "head\n<<<<<<< a\nx\n=======\ny\n>>>>>>> b\nmiddle\n<<<<<<< a\np\n=======\nq\n>>>>>>> b\ntail\n";
+        let parsed = parse_conflicts(content).expect("should parse");
+        assert_eq!(parsed.prefix, vec!["head".to_string()]);
+        assert_eq!(parsed.sections.len(), 2);
+        assert_eq!(parsed.sections[0].suffix, vec!["middle".to_string()]);
+        assert_eq!(parsed.sections[1].suffix, vec!["tail".to_string()]);
+    }
+
+    #[test]
+    fn test_parse_branch_names_captured_from_first_section_only() {
+        let content = "<<<<<<< first-left\na\n=======\nb\n>>>>>>> first-right\n<<<<<<< other-left\nc\n=======\nd\n>>>>>>> other-right\n";
+        let parsed = parse_conflicts(content).expect("should parse");
+        assert_eq!(parsed.left_name, "first-left");
+        assert_eq!(parsed.right_name, "first-right");
+    }
+
+    #[test]
+    fn test_parse_missing_closing_marker_still_returns_section() {
+        // Pins current behavior: a section without a trailing >>>>>>> still
+        // yields Some(...). "theirs" absorbs every line from ======= to EOF
+        // and right_name falls back since no closing marker is found.
+        let content = "<<<<<<< HEAD\nours\n=======\ntheirs\nmore theirs\n";
+        let parsed = parse_conflicts(content).expect("should parse");
+        assert_eq!(parsed.sections.len(), 1);
+        assert_eq!(parsed.sections[0].ours, vec!["ours".to_string()]);
+        assert_eq!(
+            parsed.sections[0].theirs,
+            vec!["theirs".to_string(), "more theirs".to_string()]
+        );
+        assert_eq!(parsed.right_name, "right");
+    }
+}

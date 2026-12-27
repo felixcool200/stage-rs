@@ -69,6 +69,10 @@ In the file list, `↑`/`↓` chooses a file and `Enter`, `→`, or `n` goes to 
 | `Space` `s` | Send the review to the waiting agent, or copy it if none is waiting, and move its comments to the history. Without new comments, it tells the agent so, or copies the last prompt again |
 | `Space` `h` | Prompt history: copy again (`y`), mark as worked (`+`) or not (`-`) |
 
+### Copying
+
+Text is copied with `wl-copy`, `xclip`, or `xsel`. If none of them works, such as over SSH, it goes through the terminal to the computer you sit at, and the message says so. The terminal has to allow this (OSC 52): kitty and herdr do, and tmux does with `set -g set-clipboard on`. stage-rs can't tell if the terminal refuses.
+
 ### Looking things up
 
 Press `d` to go to the definition of a name on the line, or `r` to see where it is used, such as to check that every caller was updated. The list shows which function each use is in, and the code around the selected one. With several names on the line, each gets a letter to press.

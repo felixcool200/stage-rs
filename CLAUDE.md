@@ -63,7 +63,7 @@ The viewer only learns about changes by polling: auto-refresh runs every 2 sec, 
 
 ### Clipboard
 
-Prompts are copied by piping them to system clipboard tools (`wl-copy`, `xclip`, or `xsel`) — no clipboard library dependency.
+Text is copied by piping it to system clipboard tools (`wl-copy`, `xclip`, or `xsel`), or else with the escape sequence OSC 52, which also works over SSH — no clipboard library dependency. A terminal doesn't answer, so messages say when the text went that way.
 
 ## Dependencies
 

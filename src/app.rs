@@ -76,7 +76,7 @@ pub struct App {
     looking_up: Option<(Lookup, String)>,
     /// Where names were looked up, to go back to
     trail: Vec<Place>,
-    clipboard: fn(&str) -> Result<()>,
+    clipboard: fn(&str) -> Result<&'static str>,
 }
 
 /// A line to go back to.
@@ -1019,9 +1019,9 @@ impl App {
             return;
         };
         self.status_message = Some(match (self.clipboard)(&lines.snippet()) {
-            Ok(()) => {
+            Ok(how) => {
                 self.drop_selection();
-                format!("Copied {}", lines.label())
+                format!("Copied {}{how}", lines.label())
             }
             Err(e) => e.to_string(),
         });
@@ -1267,7 +1267,7 @@ impl App {
                 })
         } else {
             (self.clipboard)(&prompt)
-                .map(|()| format!("Copied a prompt with {count} (Space s: copy again)"))
+                .map(|how| format!("Copied a prompt with {count}{how} (Space s: copy again)"))
         };
         self.overlay = Overlay::None;
         self.status_message = Some(match handed_over {
@@ -1300,8 +1300,8 @@ impl App {
     fn copy_again(&self, saved: &SavedPrompt) -> String {
         let count = saved.get("comments").parse().unwrap_or(0);
         match (self.clipboard)(&saved.prompt) {
-            Ok(()) => format!(
-                "Copied the prompt with {} again",
+            Ok(how) => format!(
+                "Copied the prompt with {} again{how}",
                 review::count_label(count)
             ),
             Err(e) => format!("{e}. The prompt is in {}", saved.file.display()),
@@ -1986,7 +1986,7 @@ mod tests {
         static COPIED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     }
 
-    fn no_clipboard(_: &str) -> Result<()> {
+    fn no_clipboard(_: &str) -> Result<&'static str> {
         Err(color_eyre::eyre::eyre!("No clipboard tool found"))
     }
 
@@ -1996,7 +1996,7 @@ mod tests {
         app.store = Store::at(data.path().to_path_buf());
         app.clipboard = |text| {
             COPIED.set(text.into());
-            Ok(())
+            Ok("")
         };
         app.load_comments();
         app

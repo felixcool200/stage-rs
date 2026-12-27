@@ -29,6 +29,8 @@ pub struct App {
     pub ahead_behind: (usize, usize),
     pub should_quit: bool,
     pub status_message: Option<String>,
+    /// The last refresh failed, so `status_message` holds its error
+    pub refresh_failed: bool,
     pub last_refresh: Instant,
     pub overlay: Overlay,
     /// File list filter (None = not filtering)
@@ -180,6 +182,7 @@ impl App {
             ahead_behind,
             should_quit: false,
             status_message: None,
+            refresh_failed: false,
             last_refresh: Instant::now(),
             overlay: Overlay::None,
             file_filter: None,
@@ -373,8 +376,24 @@ impl App {
         }
     }
 
+    /// The repository can change or vanish under the viewer at any time, so a
+    /// failed refresh is shown in the status bar. Returning it would exit the app.
     fn handle_refresh(&mut self) -> Result<()> {
-        self.refresh()?;
+        if let Err(e) = self.refresh() {
+            self.refresh_failed = true;
+            if self.repo.workdir().exists() {
+                // Possibly transient: keep the last good view
+                self.status_message = Some(format!("Refresh failed: {e}"));
+                return Ok(());
+            }
+            self.status_message =
+                Some("Worktree no longer exists (Space, w to view another)".into());
+            self.file_entries.clear();
+            self.selected_index = 0;
+            self.header_selected = true;
+            self.active_panel = Panel::FileList;
+            return self.load_selected_diff();
+        }
         if self.diff_state.is_some() || self.conflict_state.is_some() {
             self.load_selected_diff()?;
         }
@@ -550,18 +569,20 @@ impl App {
         if entry.is_current {
             return Ok(());
         }
-        match GitRepo::open(&entry.path.to_string_lossy()) {
-            Ok(repo) => {
-                self.repo = repo;
+        let switched = GitRepo::open(&entry.path.to_string_lossy()).and_then(|repo| {
+            let previous = std::mem::replace(&mut self.repo, repo);
+            self.refresh().inspect_err(|_| self.repo = previous)
+        });
+        match switched {
+            Ok(()) => {
                 self.diff_state = None;
                 self.conflict_state = None;
                 self.blame_data = None;
                 self.large_file_skipped = None;
                 self.file_filter = None;
                 self.selected_index = 0;
-                self.header_selected = false;
+                self.header_selected = self.file_entries.is_empty();
                 self.active_panel = Panel::FileList;
-                self.refresh()?;
                 self.load_selected_diff()?;
                 self.last_refresh = Instant::now();
                 self.status_message = Some(format!(
@@ -884,6 +905,9 @@ impl App {
             .selected_file_entry()
             .map(|e| (e.path.clone(), e.status.clone()));
         self.file_entries = self.repo.get_file_statuses()?;
+        if std::mem::take(&mut self.refresh_failed) {
+            self.status_message = None;
+        }
         self.branch_name = self.repo.branch_name();
         self.ahead_behind = self.repo.ahead_behind();
         if let Some((path, status)) = prev {
@@ -1404,6 +1428,63 @@ mod tests {
         assert!(app.diff_state.is_none());
     }
 
+    #[test]
+    fn test_viewed_worktree_deleted_keeps_running() {
+        // `rm -rf` leaves git's metadata behind, `git worktree remove` doesn't
+        for remove_metadata in [false, true] {
+            let tr = TestRepo::with_initial_commit();
+            tr.write_file("main.txt", "in the main worktree\n");
+            let (_dir, wt_path) = tr.add_worktree("feature-wt");
+            std::fs::write(wt_path.join("agent.txt"), "agent work\n").unwrap();
+            let mut app = App::new(&wt_path.to_string_lossy()).unwrap();
+            select_path(&mut app, "agent.txt");
+            app.update(Message::SwitchPanel).unwrap();
+
+            std::fs::remove_dir_all(&wt_path).unwrap();
+            if remove_metadata {
+                let wt = tr.repo.find_worktree("feature-wt").unwrap();
+                wt.prune(None).unwrap();
+            }
+            app.update(Message::AutoRefresh).unwrap();
+
+            assert!(!app.should_quit);
+            assert!(app.file_entries.is_empty());
+            assert!(app.diff_state.is_none());
+            let msg = app.status_message.as_deref().unwrap();
+            assert!(msg.contains("no longer exists"), "{msg}");
+
+            // The way out: Space, w, Enter
+            assert!(app.build_which_key_entries().iter().any(|e| e.key == 'w'));
+            app.update(Message::OpenWorktreeList).unwrap();
+            app.update(Message::SwitchWorktree).unwrap();
+            assert!(app.file_entries.iter().any(|e| e.path == "main.txt"));
+        }
+    }
+
+    #[test]
+    fn test_failed_refresh_keeps_view_until_it_recovers() {
+        let tr = TestRepo::with_initial_commit();
+        tr.write_file("hello.txt", "changed\n");
+        let mut app = App::new(&tr.path_str()).unwrap();
+        select_path(&mut app, "hello.txt");
+        let head_path = tr.repo.path().join("HEAD");
+        let good_head = std::fs::read(&head_path).unwrap();
+
+        std::fs::write(&head_path, "not a ref").unwrap();
+        app.update(Message::AutoRefresh).unwrap();
+
+        let msg = app.status_message.as_deref().unwrap();
+        assert!(msg.starts_with("Refresh failed"), "{msg}");
+        assert_eq!(app.selected_file_entry().unwrap().path, "hello.txt");
+        assert!(right_side_text(&app).contains(&"changed".to_string()));
+
+        std::fs::write(&head_path, good_head).unwrap();
+        app.update(Message::AutoRefresh).unwrap();
+
+        assert_eq!(app.status_message, None);
+        assert_eq!(app.selected_file_entry().unwrap().path, "hello.txt");
+    }
+
     // ── Conflict view ──
 
     #[test]
@@ -1487,6 +1568,27 @@ mod tests {
         );
         assert!(app.file_entries.iter().any(|e| e.path == "agent.txt"));
         assert!(right_side_text(&app).contains(&"from the other worktree".to_string()));
+    }
+
+    #[test]
+    fn test_switch_to_unreadable_worktree_stays_on_current() {
+        let tr = TestRepo::with_initial_commit();
+        tr.write_file("hello.txt", "changed\n");
+        let (_dir, _wt_path) = tr.add_worktree("feature-wt");
+        let wt_index = tr.repo.path().join("worktrees/feature-wt/index");
+        std::fs::write(wt_index, "not an index").unwrap();
+        let mut app = App::new(&tr.path_str()).unwrap();
+        select_path(&mut app, "hello.txt");
+
+        app.update(Message::OpenWorktreeList).unwrap();
+        app.update(Message::MoveDown).unwrap();
+        app.update(Message::SwitchWorktree).unwrap();
+
+        let msg = app.status_message.as_deref().unwrap();
+        assert!(msg.starts_with("Cannot open worktree"), "{msg}");
+        assert_eq!(app.repo.workdir(), tr.workdir());
+        assert_eq!(app.selected_file_entry().unwrap().path, "hello.txt");
+        assert!(app.diff_state.is_some());
     }
 
     #[test]

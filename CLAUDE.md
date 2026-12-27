@@ -50,7 +50,7 @@ Tests live in `#[cfg(test)] mod tests` blocks beside the code they exercise. Uni
 
 ### Following external changes
 
-The viewer only learns about changes by polling: auto-refresh runs every 2 sec, but pauses while an overlay, the `/` filter, or the which-key popup is open. On refresh the selection follows the selected file by path (and status section when the file appears twice), so the view doesn't jump when the agent stages or commits something. Conflict files open in the conflict view while they still contain markers and fall back to a regular diff once the markers are gone.
+The viewer only learns about changes by polling: auto-refresh runs every 2 sec, but pauses while an overlay, the `/` filter, or the which-key popup is open. On refresh the selection follows the selected file by path (and status section when the file appears twice), so the view doesn't jump when the agent stages or commits something. Conflict files open in the conflict view while they still contain markers and fall back to a regular diff once the markers are gone. A failed refresh is shown in the status bar and never exits the app; if the viewed worktree was deleted, the view is emptied and the user can switch to another worktree.
 
 ### Clipboard
 
@@ -59,7 +59,7 @@ Yank operations pipe text to system clipboard tools (`wl-copy`, `xclip`, or `xse
 ## Dependencies
 
 - **ratatui 0.29** + **crossterm 0.28** — TUI framework and terminal backend
-- **git2 0.19** — libgit2 bindings (all git operations). It has no `Repository::commondir`; `git/worktree.rs` reads the worktree `commondir` file instead.
+- **git2 0.19** — libgit2 bindings (all git operations). It has no `Repository::commondir`; `git/worktree.rs` derives it from the linked worktree's gitdir path instead.
 - **similar 2** — Text diffing engine (with `text` feature)
 - **color-eyre 0.6** — Error handling
 - **syntect 5** — Syntax highlighting (default syntaxes/themes, regex-onig backend)

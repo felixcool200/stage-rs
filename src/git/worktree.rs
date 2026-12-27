@@ -16,8 +16,8 @@ pub struct WorktreeEntry {
 /// List the main worktree (unless the repository is bare) followed by every
 /// linked worktree whose directory still exists.
 pub fn list_worktrees(repo: &Repository) -> Result<Vec<WorktreeEntry>> {
-    let common_dir = common_dir(repo)?;
-    let common = Repository::open(&common_dir)
+    let common_dir = common_dir(repo);
+    let common = Repository::open(common_dir)
         .wrap_err_with(|| format!("open common dir {}", common_dir.display()))?;
     let current = repo.workdir().map(canonical);
 
@@ -57,17 +57,15 @@ pub fn list_worktrees(repo: &Repository) -> Result<Vec<WorktreeEntry>> {
 }
 
 /// The `.git` directory shared by all worktrees. git2 0.19 has no
-/// `Repository::commondir`, so read the `commondir` file git writes into each
-/// linked worktree's gitdir (a path relative to that gitdir).
-fn common_dir(repo: &Repository) -> Result<PathBuf> {
+/// `Repository::commondir`, but a linked worktree's gitdir is always
+/// `<common>/worktrees/<id>`. Going by the path rather than the `commondir`
+/// file in there keeps this working after `git worktree remove` deletes it.
+fn common_dir(repo: &Repository) -> &Path {
     let gitdir = repo.path();
     if !repo.is_worktree() {
-        return Ok(gitdir.to_path_buf());
+        return gitdir;
     }
-    let file = gitdir.join("commondir");
-    let rel =
-        std::fs::read_to_string(&file).wrap_err_with(|| format!("read {}", file.display()))?;
-    Ok(gitdir.join(rel.trim()))
+    gitdir.ancestors().nth(2).unwrap_or(gitdir)
 }
 
 fn canonical(path: &Path) -> PathBuf {

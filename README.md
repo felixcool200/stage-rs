@@ -15,7 +15,7 @@ stage-rs is made for watching an AI agent work: the agent stages, commits, and r
 - **Worktree switcher** — jump between the main worktree and every linked one
 - **Git log** with full side-by-side commit diffs
 - **Git blame** annotations inline with diffs
-- **File search/filter** with `/`
+- **Find any file** with `/`, changed or not
 - **Context-sensitive commands** via Space (which-key style popup)
 
 ## Install
@@ -41,7 +41,7 @@ stage-rs /path/to/repo
 | `→`/`Enter` | File list → diff |
 | `←` | Diff → file list |
 | `Space` | Open commands menu |
-| `/` | Filter file list |
+| `/` | Find a file, also one without changes, to read or comment on it |
 | `q` | Quit (or close an overlay) |
 | `Ctrl+C` | Quit |
 
@@ -53,7 +53,6 @@ stage-rs /path/to/repo
 
 | Key | Action |
 |-----|--------|
-| `Space` `f` | Open any file, also one without changes, to read or comment on it |
 | `Space` `c` | List comments: go to (`Enter`), edit (`e`), delete (`d`) |
 | `Space` `p` | Copy the review prompt, and move its comments to the history |
 | `Space` `h` | Prompt history: copy again (`y`), mark as worked (`+`) or not (`-`) |

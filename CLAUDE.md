@@ -26,16 +26,15 @@ It is a **read-only** viewer of the repository. An AI agent (or the user, in ano
 **TEA (The Elm Architecture) pattern** — the entire app follows a unidirectional data flow:
 
 1. **Event** → `event.rs` polls crossterm key events, resolves them via `keymap.rs` into a `Message`
-2. **Update** → `app.rs` `App::update(Message)` handles all state transitions in a single match (exception: `poll_with_filter` and `poll_which_key` in `main.rs` mutate filter and popup state directly)
+2. **Update** → `app.rs` `App::update(Message)` handles all state transitions in a single match (exception: `poll_which_key` in `main.rs` closes its popup directly)
 3. **View** → `ui/` modules render the current `App` state as ratatui widgets (pure functions, no mutation)
 
 The main loop in `main.rs` drives this cycle and has these input paths:
 - Normal mode: keymap resolution via `event.rs`
-- Filter mode: character input for file search
 - Which-key popup: single-key command selection
 - Comment box and file picker (`App::is_typing`): raw terminal events go through `App::handle_text_event`
 
-When an overlay is active, `event.rs` picks that overlay's `InputContext`; otherwise `App::panel_context` does. Keys still resolve through the `keymap.rs` tables. Filter, which-key, comment, and file picker input skip the keymap entirely.
+When an overlay is active, `event.rs` picks that overlay's `InputContext`; otherwise `App::panel_context` does. Keys still resolve through the `keymap.rs` tables. Which-key, comment, and file picker input skip the keymap entirely.
 
 ### Key modules
 
@@ -55,7 +54,7 @@ Tests live in `#[cfg(test)] mod tests` blocks beside the code they exercise. Uni
 
 ### Following external changes
 
-The viewer only learns about changes by polling: auto-refresh runs every 2 sec, but pauses while an overlay, the `/` filter, the which-key popup, or the comment box is open, and while lines are being selected. On refresh the selection follows the selected file by path (and status section when the file appears twice), so the view doesn't jump when the agent stages or commits something. A conflicted file is shown as a regular diff against HEAD, markers included. A failed refresh is shown in the status bar and never exits the app; if the viewed worktree was deleted, the view is emptied and the user can switch to another worktree.
+The viewer only learns about changes by polling: auto-refresh runs every 2 sec, but pauses while an overlay, the which-key popup, or the comment box is open, and while lines are being selected. On refresh the selection follows the selected file by path (and status section when the file appears twice), so the view doesn't jump when the agent stages or commits something. A conflicted file is shown as a regular diff against HEAD, markers included. A failed refresh is shown in the status bar and never exits the app; if the viewed worktree was deleted, the view is emptied and the user can switch to another worktree.
 
 ### Clipboard
 
@@ -73,7 +72,6 @@ Prompts are copied by piping them to system clipboard tools (`wl-copy`, `xclip`,
 
 ## Special patterns to know
 
-- `main.rs` has `poll_*` functions for the filter and which-key input modes. The main loop dispatches to the right one based on current app state.
 - `Overlay` variants: GitLog, WorktreeList, CommitDetail, CommentList, PromptHistory, FilePicker. Each has an `InputContext` in `keymap.rs` and a renderer in `ui/popup.rs` or `overlays/`.
 - `DiffLine.content` has tabs expanded for display. Use `source()` for text that leaves the app, and `line_no` for file line numbers; display rows are not file lines.
 - `App.opened_file` is a file from the file picker without changes. While it is set, it is shown instead of the selected entry; moving in the file list clears it.

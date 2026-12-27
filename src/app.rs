@@ -2,7 +2,7 @@ use crate::clipboard::copy_to_clipboard;
 use crate::git::{self, BlameLine, DiffLine, FileEntry, FileStatus, GitRepo, Hunk, LogEntry};
 use crate::keymap::InputContext;
 use crate::overlays::comment_draft::{CommentDraft, DraftAction};
-use crate::overlays::file_picker::{matches_filter, FilePickerState, PickerAction};
+use crate::overlays::file_picker::{FilePickerState, PickerAction};
 use crate::overlays::prompt_history::{self, PromptHistoryState};
 use crate::overlays::worktree_list::WorktreeListState;
 use crate::review::{self, Comment, Store};
@@ -36,8 +36,6 @@ pub struct App {
     pub refresh_failed: bool,
     pub last_refresh: Instant,
     pub overlay: Overlay,
-    /// File list filter (None = not filtering)
-    pub file_filter: Option<String>,
     /// Blame annotations for the current file (None = blame not loaded)
     pub blame_data: Option<Vec<BlameLine>>,
     /// File and HEAD commit that `blame_data` was loaded for
@@ -177,9 +175,6 @@ pub enum Message {
     Refresh,
     AutoRefresh,
     ToggleBlame,
-    // Filter
-    StartFilter,
-    ClearFilter,
     // Read-only browsers
     OpenFilePicker,
     OpenWorktreeList,
@@ -241,7 +236,6 @@ impl App {
             refresh_failed: false,
             last_refresh: Instant::now(),
             overlay: Overlay::None,
-            file_filter: None,
             blame_data: None,
             blame_source: None,
             show_blame: false,
@@ -314,7 +308,7 @@ impl App {
             ('c', "review comments", OpenCommentList),
             ('p', "copy review prompt", CopyReviewPrompt),
             ('h', "prompt history", OpenPromptHistory),
-            ('f', "open any file", OpenFilePicker),
+            ('f', "find file", OpenFilePicker),
         ] {
             entries.push(WhichKeyEntry {
                 key,
@@ -363,10 +357,6 @@ impl App {
 
             // ── Blame ────────────────────────────────────────────────────
             Message::ToggleBlame => self.handle_toggle_blame(),
-
-            // ── Filter ───────────────────────────────────────────────────
-            Message::StartFilter => self.file_filter = Some(String::new()),
-            Message::ClearFilter => self.file_filter = None,
 
             // ── Read-only browsers ───────────────────────────────────────
             Message::OpenFilePicker => self.handle_open_file_picker(),
@@ -692,12 +682,9 @@ impl App {
 
     fn handle_open_file_picker(&mut self) {
         match self.repo.tracked_files() {
-            Ok(mut files) => {
-                // Untracked files are only in the list of changes
-                files.extend(self.file_entries.iter().map(|e| e.path.clone()));
-                files.sort();
-                files.dedup();
-                self.overlay = Overlay::FilePicker(FilePickerState::new(files));
+            Ok(tracked) => {
+                let changed = self.file_entries.iter().map(|e| e.path.clone()).collect();
+                self.overlay = Overlay::FilePicker(FilePickerState::new(changed, tracked));
             }
             Err(e) => self.status_message = Some(format!("Cannot list files: {e}")),
         }
@@ -951,7 +938,6 @@ impl App {
                 self.blame_data = None;
                 self.blame_source = None;
                 self.large_file_skipped = None;
-                self.file_filter = None;
                 self.opened_file = None;
                 self.load_comments();
                 self.selected_index = 0;
@@ -1293,28 +1279,6 @@ impl App {
         Ok(())
     }
 
-    pub fn filtered_entries(&self) -> Vec<(usize, &FileEntry)> {
-        self.file_entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| match &self.file_filter {
-                None => true,
-                Some(f) => matches_filter(&e.path, f),
-            })
-            .collect()
-    }
-
-    /// Select the first file matching the filter and show its diff.
-    pub fn select_first_match(&mut self) -> Result<()> {
-        if let Some((idx, _)) = self.filtered_entries().first() {
-            self.selected_index = *idx;
-            self.header_selected = false;
-            self.opened_file = None;
-            self.load_selected_diff()?;
-        }
-        Ok(())
-    }
-
     /// Update current_hunk to the hunk nearest the top visible area during scroll.
     fn update_current_hunk_from_scroll(ds: &mut DiffState) {
         // Use 1/3 offset only when there's room to scroll up; otherwise use the
@@ -1511,75 +1475,6 @@ mod tests {
         .is_active());
     }
 
-    // ── filtered_entries ──
-
-    fn make_entries(paths: &[&str]) -> Vec<FileEntry> {
-        paths
-            .iter()
-            .map(|p| FileEntry {
-                path: p.to_string(),
-                status: FileStatus::Unstaged(git::ChangeKind::Modified),
-                insertions: 0,
-                deletions: 0,
-            })
-            .collect()
-    }
-
-    fn filtered_paths(app: &App) -> Vec<String> {
-        app.filtered_entries()
-            .iter()
-            .map(|(_, e)| e.path.clone())
-            .collect()
-    }
-
-    #[test]
-    fn test_filtered_entries_no_filter() {
-        let tr = TestRepo::with_initial_commit();
-        let mut app = App::new(&tr.path_str()).unwrap();
-        app.file_entries = make_entries(&["a.rs", "b.rs"]);
-        app.file_filter = None;
-        assert_eq!(filtered_paths(&app).len(), 2);
-    }
-
-    #[test]
-    fn test_filtered_entries_single_word() {
-        let tr = TestRepo::with_initial_commit();
-        let mut app = App::new(&tr.path_str()).unwrap();
-        app.file_entries = make_entries(&["src/main.rs", "src/lib.rs", "Cargo.toml"]);
-        app.file_filter = Some("main".into());
-        assert_eq!(filtered_paths(&app), vec!["src/main.rs"]);
-    }
-
-    #[test]
-    fn test_filtered_entries_multi_word() {
-        let tr = TestRepo::with_initial_commit();
-        let mut app = App::new(&tr.path_str()).unwrap();
-        app.file_entries = make_entries(&["src/main.rs", "src/lib.rs", "Cargo.toml"]);
-        app.file_filter = Some("src rs".into());
-        let result = filtered_paths(&app);
-        assert!(result.contains(&"src/main.rs".to_string()));
-        assert!(result.contains(&"src/lib.rs".to_string()));
-        assert!(!result.contains(&"Cargo.toml".to_string()));
-    }
-
-    #[test]
-    fn test_filtered_entries_case_insensitive() {
-        let tr = TestRepo::with_initial_commit();
-        let mut app = App::new(&tr.path_str()).unwrap();
-        app.file_entries = make_entries(&["src/main.rs", "README.md"]);
-        app.file_filter = Some("MAIN".into());
-        assert_eq!(filtered_paths(&app), vec!["src/main.rs"]);
-    }
-
-    #[test]
-    fn test_filtered_entries_empty_filter() {
-        let tr = TestRepo::with_initial_commit();
-        let mut app = App::new(&tr.path_str()).unwrap();
-        app.file_entries = make_entries(&["a.rs", "b.rs"]);
-        app.file_filter = Some(String::new());
-        assert_eq!(filtered_paths(&app).len(), 2);
-    }
-
     // ── update_current_hunk_from_scroll ──
 
     fn make_diff_state_with_hunks() -> DiffState {
@@ -1667,17 +1562,6 @@ mod tests {
         assert_eq!(app.active_panel, Panel::DiffView);
         app.update(Message::SwitchPanel).unwrap();
         assert_eq!(app.active_panel, Panel::FileList);
-    }
-
-    #[test]
-    fn test_update_start_and_clear_filter() {
-        let tr = TestRepo::with_initial_commit();
-        let mut app = App::new(&tr.path_str()).unwrap();
-        assert!(app.file_filter.is_none());
-        app.update(Message::StartFilter).unwrap();
-        assert_eq!(app.file_filter, Some(String::new()));
-        app.update(Message::ClearFilter).unwrap();
-        assert!(app.file_filter.is_none());
     }
 
     // ── Picking up changes made outside the viewer ──
@@ -1869,18 +1753,25 @@ mod tests {
     }
 
     #[test]
-    fn test_filtering_loads_the_matching_diff() {
+    fn test_finding_a_changed_file_selects_it_in_the_list() {
         let tr = TestRepo::with_initial_commit();
         tr.write_file("first.txt", "first\n");
         tr.write_file("second.txt", "second\n");
         let mut app = App::new(&tr.path_str()).unwrap();
-        app.update(Message::MoveUp).unwrap();
-        assert!(app.header_selected);
 
-        app.file_filter = Some("sec".into());
-        app.select_first_match().unwrap();
+        app.update(Message::OpenFilePicker).unwrap();
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        for code in ['s', 'e', 'c']
+            .map(KeyCode::Char)
+            .into_iter()
+            .chain([KeyCode::Enter])
+        {
+            app.handle_text_event(&Event::Key(KeyEvent::from(code)))
+                .unwrap();
+        }
 
         assert_eq!(app.selected_file_entry().unwrap().path, "second.txt");
+        assert_eq!(app.active_panel, Panel::DiffView);
         assert_eq!(right_side_text(&app), ["second"]);
     }
 

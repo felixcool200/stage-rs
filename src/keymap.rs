@@ -135,8 +135,8 @@ static FILE_LIST: &[Binding] = &[
     },
     Binding {
         keys: &[KeyBind::plain(Char('/'))],
-        label: "filter",
-        message: StartFilter,
+        label: "find file",
+        message: OpenFilePicker,
         show_in_hint: true,
     },
     Binding {
@@ -224,6 +224,12 @@ static DIFF_VIEW: &[Binding] = &[
         keys: &[KeyBind::plain(KeyCode::PageDown)],
         label: "page",
         message: Message::PageDown,
+        show_in_hint: false,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Char('/'))],
+        label: "find file",
+        message: OpenFilePicker,
         show_in_hint: false,
     },
 ];
@@ -655,11 +661,13 @@ mod tests {
     }
 
     #[test]
-    fn test_filelist_slash_starts_filter() {
-        assert!(matches!(
-            resolve(InputContext::FileList, key(KeyCode::Char('/'))),
-            Some(Message::StartFilter)
-        ));
+    fn test_slash_finds_a_file() {
+        for ctx in [InputContext::FileList, InputContext::DiffView] {
+            assert!(matches!(
+                resolve(ctx, key(KeyCode::Char('/'))),
+                Some(Message::OpenFilePicker)
+            ));
+        }
     }
 
     #[test]

@@ -96,10 +96,6 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
             if crossterm::event::poll(Duration::from_millis(250))? {
                 app.handle_text_event(&crossterm::event::read()?)?;
             }
-        } else if app.file_filter.is_some() {
-            if let Some(msg) = poll_with_filter(app)? {
-                app.update(msg)?;
-            }
         } else if app.which_key.is_some() {
             if let Some(msg) = poll_which_key(app)? {
                 app.update(msg)?;
@@ -142,42 +138,5 @@ fn poll_which_key(app: &mut App) -> Result<Option<app::Message>> {
     }
 
     // Any non-matching key (including Esc) closes the popup
-    Ok(None)
-}
-
-fn poll_with_filter(app: &mut App) -> Result<Option<app::Message>> {
-    let Some(key) = poll_key()? else {
-        return Ok(None);
-    };
-
-    use crossterm::event::{KeyCode, KeyModifiers};
-    match (key.modifiers, key.code) {
-        (_, KeyCode::Esc) => {
-            return Ok(Some(app::Message::ClearFilter));
-        }
-        (_, KeyCode::Enter) => {
-            // Confirm filter and go back to normal mode — keep filter text active
-            app.select_first_match()?;
-            app.file_filter = None;
-            return Ok(None);
-        }
-        (_, KeyCode::Backspace) => {
-            if let Some(ref mut f) = app.file_filter {
-                f.pop();
-            }
-        }
-        (_, KeyCode::Char(ch))
-            if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
-        {
-            if let Some(ref mut f) = app.file_filter {
-                f.push(ch);
-            }
-        }
-        (KeyModifiers::CONTROL, KeyCode::Char('c')) => {
-            return Ok(Some(app::Message::Quit));
-        }
-        _ => {}
-    }
-    app.select_first_match()?;
     Ok(None)
 }

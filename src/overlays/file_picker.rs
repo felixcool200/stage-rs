@@ -6,9 +6,10 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
+use std::collections::HashSet;
 
 /// Whether `path` contains every word of `filter`, ignoring case.
-pub fn matches_filter(path: &str, filter: &str) -> bool {
+fn matches_filter(path: &str, filter: &str) -> bool {
     let path = path.to_lowercase();
     filter
         .to_lowercase()
@@ -18,7 +19,9 @@ pub fn matches_filter(path: &str, filter: &str) -> bool {
 
 /// Finds any file in the worktree by typing parts of its path.
 pub struct FilePickerState {
+    /// The changed files, then the rest
     files: Vec<String>,
+    changed: usize,
     query: String,
     selected: usize,
 }
@@ -31,18 +34,28 @@ pub enum PickerAction {
 }
 
 impl FilePickerState {
-    pub fn new(files: Vec<String>) -> Self {
+    pub fn new(changed: Vec<String>, tracked: Vec<String>) -> Self {
+        let mut files = changed;
+        // A file can be both staged and unstaged
+        let mut seen = HashSet::new();
+        files.retain(|f| seen.insert(f.clone()));
+        let changed = files.len();
+        files.extend(tracked.into_iter().filter(|f| !seen.contains(f)));
         Self {
             files,
+            changed,
             query: String::new(),
             selected: 0,
         }
     }
 
-    fn matches(&self) -> Vec<&String> {
+    /// Matching files, and whether each has changes.
+    fn matches(&self) -> Vec<(&str, bool)> {
         self.files
             .iter()
-            .filter(|f| matches_filter(f, &self.query))
+            .enumerate()
+            .filter(|(_, f)| matches_filter(f, &self.query))
+            .map(|(i, f)| (f.as_str(), i < self.changed))
             .collect()
     }
 
@@ -58,7 +71,7 @@ impl FilePickerState {
             KeyCode::Esc => return PickerAction::Cancel,
             KeyCode::Char('c') if ctrl => return PickerAction::Cancel,
             KeyCode::Enter => {
-                if let Some(file) = self.matches().get(self.selected) {
+                if let Some((file, _)) = self.matches().get(self.selected) {
                     return PickerAction::Open(file.to_string());
                 }
             }
@@ -87,7 +100,7 @@ pub fn render(state: &FilePickerState, theme: &Theme, frame: &mut Frame) {
     let matches = state.matches();
     let block = Block::default()
         .title(format!(
-            " Open file ({} of {}) ",
+            " Find file ({} of {}, changed first) ",
             matches.len(),
             state.files.len()
         ))
@@ -112,7 +125,10 @@ pub fn render(state: &FilePickerState, theme: &Theme, frame: &mut Frame) {
 
     let items: Vec<ListItem> = matches
         .iter()
-        .map(|f| ListItem::new(f.as_str()).style(Style::default().fg(theme.fg)))
+        .map(|&(file, changed)| {
+            let color = if changed { theme.yellow } else { theme.fg };
+            ListItem::new(file).style(Style::default().fg(color))
+        })
         .collect();
     let list = List::new(items).highlight_style(
         Style::default()
@@ -130,9 +146,37 @@ mod tests {
     use crossterm::event::KeyEvent;
 
     #[test]
+    fn test_changed_files_come_first_and_once() {
+        let changed = ["z.rs", "new.rs", "z.rs"].map(String::from);
+        let tracked = ["a.rs", "z.rs"].map(String::from);
+        let picker = FilePickerState::new(changed.to_vec(), tracked.to_vec());
+        assert_eq!(
+            picker.matches(),
+            [("z.rs", true), ("new.rs", true), ("a.rs", false)]
+        );
+    }
+
+    #[test]
+    fn test_matches_filter() {
+        for (filter, expected) in [
+            ("", true),
+            ("main", true),
+            ("rs src", true),
+            ("MAIN", true),
+            ("src lib", false),
+        ] {
+            assert_eq!(
+                matches_filter("src/Main.rs", filter),
+                expected,
+                "{filter:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_typing_narrows_the_list_and_enter_opens() {
-        let files = ["src/app.rs", "src/ui.rs", "docs/App.md"];
-        let mut picker = FilePickerState::new(files.map(String::from).to_vec());
+        let files = ["docs/App.md", "src/app.rs", "src/ui.rs"].map(String::from);
+        let mut picker = FilePickerState::new(vec![], files.to_vec());
         let mut press = |code| picker.handle_event(&Event::Key(KeyEvent::from(code)));
 
         press(KeyCode::Down);

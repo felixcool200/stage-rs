@@ -24,7 +24,7 @@ stage-rs is a **read-only** viewer. An AI agent (or the user, in another termina
 **TEA (The Elm Architecture) pattern** — the entire app follows a unidirectional data flow:
 
 1. **Event** → `event.rs` polls crossterm key events, resolves them via `keymap.rs` into a `Message`
-2. **Update** → `app.rs` `App::update(Message)` handles all state transitions in a single match (exception: `poll_with_filter` and `poll_which_key` in `main.rs` mutate filter, selection, and popup state directly)
+2. **Update** → `app.rs` `App::update(Message)` handles all state transitions in a single match (exception: `poll_with_filter` and `poll_which_key` in `main.rs` mutate filter and popup state directly)
 3. **View** → `ui/` modules render the current `App` state as ratatui widgets (pure functions, no mutation)
 
 The main loop in `main.rs` drives this cycle and has three input paths:

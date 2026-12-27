@@ -146,11 +146,7 @@ fn poll_with_filter(app: &mut App) -> Result<Option<app::Message>> {
         }
         (_, KeyCode::Enter) => {
             // Confirm filter and go back to normal mode — keep filter text active
-            // Select first matching entry
-            if let Some((idx, _)) = app.filtered_entries().first() {
-                app.selected_index = *idx;
-                app.header_selected = false;
-            }
+            app.select_first_match()?;
             app.file_filter = None;
             return Ok(None);
         }
@@ -171,10 +167,6 @@ fn poll_with_filter(app: &mut App) -> Result<Option<app::Message>> {
         }
         _ => {}
     }
-    // Update selected index to first matching entry
-    if let Some((idx, _)) = app.filtered_entries().first() {
-        app.selected_index = *idx;
-        app.header_selected = false;
-    }
+    app.select_first_match()?;
     Ok(None)
 }

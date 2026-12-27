@@ -933,6 +933,16 @@ impl App {
             .collect()
     }
 
+    /// Select the first file matching the filter and show its diff.
+    pub fn select_first_match(&mut self) -> Result<()> {
+        if let Some((idx, _)) = self.filtered_entries().first() {
+            self.selected_index = *idx;
+            self.header_selected = false;
+            self.load_selected_diff()?;
+        }
+        Ok(())
+    }
+
     fn get_yank_text(&self) -> Option<String> {
         // In git log overlay, yank the selected commit hash
         if let Overlay::GitLog {
@@ -1543,6 +1553,22 @@ mod tests {
         assert!(app.blame_data.is_none());
         let msg = app.status_message.as_deref().unwrap();
         assert!(msg.starts_with("Blame failed"), "{msg}");
+    }
+
+    #[test]
+    fn test_filtering_loads_the_matching_diff() {
+        let tr = TestRepo::with_initial_commit();
+        tr.write_file("first.txt", "first\n");
+        tr.write_file("second.txt", "second\n");
+        let mut app = App::new(&tr.path_str()).unwrap();
+        app.update(Message::MoveUp).unwrap();
+        assert!(app.header_selected);
+
+        app.file_filter = Some("sec".into());
+        app.select_first_match().unwrap();
+
+        assert_eq!(app.selected_file_entry().unwrap().path, "second.txt");
+        assert_eq!(right_side_text(&app), ["second"]);
     }
 
     // ── Conflict view ──

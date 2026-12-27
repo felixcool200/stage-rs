@@ -8,6 +8,7 @@ use crate::overlays::worktree_list::WorktreeListState;
 use crate::syntax::Highlighter;
 use crate::theme::Theme;
 use color_eyre::Result;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::time::Instant;
 
@@ -50,6 +51,8 @@ pub struct App {
     pub term_height: usize,
     /// Large file that was skipped during auto-load (path, size_bytes, is_staged)
     pub large_file_skipped: Option<(String, u64, bool)>,
+    /// Large file the user chose to load anyway (path, is_staged)
+    pub large_file_approved: Option<(String, bool)>,
 }
 
 pub struct DiffState {
@@ -66,6 +69,8 @@ pub struct DiffState {
     pub is_staged: bool,
     /// Horizontal scroll offset (columns)
     pub h_scroll: usize,
+    /// Hash of the old and new content, to skip diffing unchanged files
+    pub content_hash: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +199,7 @@ impl App {
             theme,
             term_height: 24,
             large_file_skipped: None,
+            large_file_approved: None,
         };
         // Load diff for the initially selected file
         if !app.file_entries.is_empty() {
@@ -394,10 +400,7 @@ impl App {
             self.active_panel = Panel::FileList;
             return self.load_selected_diff();
         }
-        if self.diff_state.is_some() || self.conflict_state.is_some() {
-            self.load_selected_diff()?;
-        }
-        Ok(())
+        self.load_selected_diff()
     }
 
     // ── Navigation handlers ──────────────────────────────────────────────────
@@ -449,40 +452,8 @@ impl App {
 
     fn handle_load_large_file(&mut self) -> Result<()> {
         if let Some((path, _, staged)) = self.large_file_skipped.take() {
-            self.status_message = Some(format!("Loading large file: {path}"));
-            match self.repo.get_diff_content(&path, staged) {
-                Ok((old, new)) => {
-                    let (left_lines, right_lines, hunks) = git::compute_diff(&old, &new);
-                    let max_scroll = left_lines.len().max(right_lines.len());
-                    let viewport = self
-                        .diff_state
-                        .as_ref()
-                        .map(|ds| ds.viewport_height)
-                        .unwrap_or(24);
-                    let offset = viewport / 3;
-                    let scroll = hunks
-                        .first()
-                        .map(|h| h.display_start.saturating_sub(offset))
-                        .unwrap_or(0);
-                    self.diff_state = Some(DiffState {
-                        file_path: path,
-                        left_lines,
-                        right_lines,
-                        hunks,
-                        current_hunk: 0,
-                        scroll,
-                        max_scroll,
-                        viewport_height: viewport,
-                        is_staged: staged,
-                        h_scroll: 0,
-                    });
-                    self.status_message = None;
-                }
-                Err(_) => {
-                    self.diff_state = None;
-                    self.status_message = Some(format!("Cannot diff: {path}"));
-                }
-            }
+            self.large_file_approved = Some((path, staged));
+            self.load_selected_diff()?;
         }
         Ok(())
     }
@@ -804,8 +775,7 @@ impl App {
             } else {
                 // At index 0, move to header
                 self.header_selected = true;
-                self.diff_state = None;
-                self.conflict_state = None;
+                self.load_selected_diff()?;
             }
             return Ok(());
         }
@@ -878,8 +848,7 @@ impl App {
                 // Wrap to top (header)
                 self.header_selected = true;
                 self.selected_index = 0;
-                self.diff_state = None;
-                self.conflict_state = None;
+                self.load_selected_diff()?;
             }
             return Ok(());
         }
@@ -1077,9 +1046,13 @@ impl App {
 
         let staged = matches!(status, FileStatus::Staged(_));
 
-        // Check file size before loading to avoid freezing on huge files
+        // Check file size before loading to avoid freezing on huge files. The
+        // approval lasts until another file is opened.
+        let approved = self.large_file_approved.take() == Some((path.clone(), staged));
         let file_size = self.estimate_file_size(&path, staged);
-        if file_size > LARGE_FILE_THRESHOLD {
+        if approved {
+            self.large_file_approved = Some((path.clone(), staged));
+        } else if file_size > LARGE_FILE_THRESHOLD {
             self.diff_state = None;
             self.large_file_skipped = Some((path, file_size, staged));
             return Ok(());
@@ -1087,6 +1060,17 @@ impl App {
 
         match self.repo.get_diff_content(&path, staged) {
             Ok((old, new)) => {
+                let mut hasher = DefaultHasher::new();
+                (&old, &new).hash(&mut hasher);
+                let content_hash = hasher.finish();
+                // Auto-refresh gets here every 2s; diffing is the slow part
+                if self.diff_state.as_ref().is_some_and(|ds| {
+                    ds.content_hash == content_hash
+                        && ds.file_path == path
+                        && ds.is_staged == staged
+                }) {
+                    return Ok(());
+                }
                 let (left_lines, right_lines, hunks) = git::compute_diff(&old, &new);
                 let max_scroll = left_lines.len().max(right_lines.len());
                 // Preserve scroll position when reloading the same file
@@ -1115,6 +1099,7 @@ impl App {
                     viewport_height: prev_viewport,
                     is_staged: staged,
                     h_scroll: prev_h_scroll,
+                    content_hash,
                 });
             }
             Err(_) => {
@@ -1289,6 +1274,7 @@ mod tests {
             viewport_height: 30,
             is_staged: false,
             h_scroll: 0,
+            content_hash: 0,
         }
     }
 
@@ -1483,6 +1469,44 @@ mod tests {
 
         assert_eq!(app.status_message, None);
         assert_eq!(app.selected_file_entry().unwrap().path, "hello.txt");
+    }
+
+    #[test]
+    fn test_large_file_stays_open_across_refresh() {
+        let tr = TestRepo::with_initial_commit();
+        let line = "a line of agent output\n";
+        let big = line.repeat(LARGE_FILE_THRESHOLD as usize / line.len() + 1);
+        tr.write_file("big.txt", &big);
+        let mut app = App::new(&tr.path_str()).unwrap();
+        assert!(app.large_file_skipped.is_some(), "asks before loading");
+
+        app.update(Message::SwitchPanel).unwrap();
+        app.update(Message::AutoRefresh).unwrap();
+        assert!(app.large_file_skipped.is_none());
+        assert!(app.diff_state.is_some());
+
+        // Still picks up changes
+        tr.write_file("big.txt", &format!("{big}the last line\n"));
+        app.update(Message::AutoRefresh).unwrap();
+        assert_eq!(right_side_text(&app).last().unwrap(), "the last line");
+    }
+
+    #[test]
+    fn test_large_file_notice_goes_away_with_its_file() {
+        let tr = TestRepo::with_initial_commit();
+        tr.write_file("big.txt", &"x".repeat(LARGE_FILE_THRESHOLD as usize + 1));
+
+        let mut app = App::new(&tr.path_str()).unwrap();
+        assert!(app.large_file_skipped.is_some());
+        app.update(Message::MoveUp).unwrap();
+        assert!(app.header_selected);
+        assert!(app.large_file_skipped.is_none(), "moved to the header");
+
+        app.update(Message::MoveDown).unwrap();
+        assert!(app.large_file_skipped.is_some());
+        std::fs::remove_file(tr.workdir().join("big.txt")).unwrap();
+        app.update(Message::AutoRefresh).unwrap();
+        assert!(app.large_file_skipped.is_none(), "file deleted");
     }
 
     // ── Conflict view ──

@@ -65,13 +65,14 @@ Auto-refresh pauses while you select and write, so the code doesn't move under y
 
 Unsent comments survive a restart. Sent prompts are Markdown files in `~/.local/share/stage-rs/prompts` (or under `$XDG_DATA_HOME`), with the branch, commit, and result at the top. You can add your own notes there, or ask an agent to look for patterns in what worked.
 
-### Commands (Space on the Repository row)
+### Other commands
 
 | Key | Action |
 |-----|--------|
-| `l` | Git log |
-| `r` | Refresh |
-| `T` | Next theme |
+| `Space` `B` | Blame, in a diff |
+| `Space` `l` | Git log |
+| `Space` `r` | Refresh |
+| `Space` `T` | Next theme |
 
 ## License
 

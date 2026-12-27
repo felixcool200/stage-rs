@@ -21,8 +21,6 @@ pub struct App {
     pub repo: GitRepo,
     pub file_entries: Vec<FileEntry>,
     pub selected_index: usize,
-    /// Whether the "Repository" header is selected (above all files)
-    pub header_selected: bool,
     /// A file opened with the file picker, shown instead of the selected entry.
     /// It usually has no changes, so it isn't in `file_entries`.
     pub opened_file: Option<String>,
@@ -232,12 +230,10 @@ impl App {
         let theme = Theme::from_env();
         let highlighter = Highlighter::new(&theme.syntax_theme);
 
-        let no_files = file_entries.is_empty();
         let mut app = Self {
             repo,
             file_entries,
             selected_index: 0,
-            header_selected: no_files,
             opened_file: None,
             active_panel: Panel::FileList,
             diff_state: None,
@@ -270,65 +266,36 @@ impl App {
         Ok(app)
     }
 
-    /// Returns the currently selected file entry, or None if the header is selected.
+    /// The selected file, or None if there are no changes or a file from the
+    /// file picker is shown instead.
     pub fn selected_file_entry(&self) -> Option<&FileEntry> {
-        if self.header_selected {
-            None
-        } else {
-            self.file_entries.get(self.selected_index)
+        if self.opened_file.is_some() {
+            return None;
         }
+        self.file_entries.get(self.selected_index)
     }
 
     pub fn build_which_key_entries(&self) -> Vec<WhichKeyEntry> {
         use Message::*;
-        let mut entries = Vec::new();
-
-        match self.active_panel {
-            Panel::FileList if self.header_selected => {
-                // Repository-level views
-                entries.push(WhichKeyEntry {
-                    key: 'l',
-                    label: "log",
-                    message: OpenGitLog,
-                });
-                entries.push(WhichKeyEntry {
-                    key: 'r',
-                    label: "refresh",
-                    message: Refresh,
-                });
-            }
-            Panel::FileList => {}
-            Panel::DiffView => {
-                entries.push(WhichKeyEntry {
-                    key: 'B',
-                    label: "blame",
-                    message: ToggleBlame,
-                });
-                entries.push(WhichKeyEntry {
-                    key: 'r',
-                    label: "refresh",
-                    message: Refresh,
-                });
-            }
-        }
-        for (key, label, message) in [
-            ('c', "review comments", OpenCommentList),
-            ('p', "copy review prompt", CopyReviewPrompt),
-            ('h', "prompt history", OpenPromptHistory),
-            ('f', "find file", OpenFilePicker),
-        ] {
-            entries.push(WhichKeyEntry {
+        let in_diff = self.active_panel == Panel::DiffView;
+        in_diff
+            .then_some(('B', "blame", ToggleBlame))
+            .into_iter()
+            .chain([
+                ('c', "review comments", OpenCommentList),
+                ('p', "copy review prompt", CopyReviewPrompt),
+                ('h', "prompt history", OpenPromptHistory),
+                ('f', "find file", OpenFilePicker),
+                ('l', "log", OpenGitLog),
+                ('r', "refresh", Refresh),
+                ('T', "next theme", CycleTheme),
+            ])
+            .map(|(key, label, message)| WhichKeyEntry {
                 key,
                 label,
                 message,
-            });
-        }
-        entries.push(WhichKeyEntry {
-            key: 'T',
-            label: "next theme",
-            message: CycleTheme,
-        });
-        entries
+            })
+            .collect()
     }
 
     pub fn update(&mut self, msg: Message) -> Result<()> {
@@ -444,7 +411,6 @@ impl App {
             self.status_message = Some("This worktree no longer exists (q to quit)".into());
             self.file_entries.clear();
             self.selected_index = 0;
-            self.header_selected = true;
             self.active_panel = Panel::FileList;
             return self.load_selected_diff();
         }
@@ -495,10 +461,10 @@ impl App {
     }
 
     fn handle_switch_panel(&mut self) {
-        // Don't switch to diff view when header is selected (no diff loaded)
-        if self.header_selected
+        // There is no diff to go to without a file
+        if self.active_panel == Panel::FileList
             && self.opened_file.is_none()
-            && self.active_panel == Panel::FileList
+            && self.selected_file_entry().is_none()
         {
             return;
         }
@@ -715,12 +681,8 @@ impl App {
             Some(index) => {
                 self.opened_file = None;
                 self.selected_index = index;
-                self.header_selected = false;
             }
-            None => {
-                self.opened_file = Some(path);
-                self.header_selected = true;
-            }
+            None => self.opened_file = Some(path),
         }
         self.load_selected_diff()?;
         // The large-file notice is answered from the file list
@@ -1113,23 +1075,7 @@ impl App {
         }
 
         if self.active_panel == Panel::FileList {
-            self.opened_file = None;
-            if self.header_selected {
-                // Wrap to bottom
-                if !self.file_entries.is_empty() {
-                    self.header_selected = false;
-                    self.selected_index = self.file_entries.len() - 1;
-                    self.load_selected_diff()?;
-                }
-            } else if self.selected_index > 0 {
-                self.selected_index -= 1;
-                self.load_selected_diff()?;
-            } else {
-                // At index 0, move to header
-                self.header_selected = true;
-                self.load_selected_diff()?;
-            }
-            return Ok(());
+            return self.select_next_file(false);
         }
         if let Some(ds) = &mut self.diff_state {
             ds.scroll = ds.scroll.saturating_sub(1);
@@ -1178,25 +1124,7 @@ impl App {
         }
 
         if self.active_panel == Panel::FileList {
-            self.opened_file = None;
-            if self.header_selected {
-                if !self.file_entries.is_empty() {
-                    self.header_selected = false;
-                    self.selected_index = 0;
-                    self.load_selected_diff()?;
-                }
-            } else if !self.file_entries.is_empty()
-                && self.selected_index < self.file_entries.len() - 1
-            {
-                self.selected_index += 1;
-                self.load_selected_diff()?;
-            } else if !self.file_entries.is_empty() {
-                // Wrap to top (header)
-                self.header_selected = true;
-                self.selected_index = 0;
-                self.load_selected_diff()?;
-            }
-            return Ok(());
+            return self.select_next_file(true);
         }
         if let Some(ds) = &mut self.diff_state {
             if ds.scroll < ds.max_scroll {
@@ -1207,11 +1135,23 @@ impl App {
         Ok(())
     }
 
+    /// Move in the file list, around the ends. From a file that isn't in the
+    /// list, go back to the one that was selected.
+    fn select_next_file(&mut self, down: bool) -> Result<()> {
+        let count = self.file_entries.len();
+        if self.opened_file.take().is_none() && count > 0 {
+            let step = if down { 1 } else { count - 1 };
+            self.selected_index = (self.selected_index + step) % count;
+        }
+        self.load_selected_diff()
+    }
+
     fn refresh(&mut self) -> Result<()> {
         // Track the selection by file rather than position: staging or
         // committing reorders the list, and the viewer should stay put.
         let prev = self
-            .selected_file_entry()
+            .file_entries
+            .get(self.selected_index)
             .map(|e| (e.path.clone(), e.status.clone()));
         self.file_entries = self.repo.get_file_statuses()?;
         if std::mem::take(&mut self.refresh_failed) {
@@ -1230,11 +1170,8 @@ impl App {
                 return Ok(());
             }
         }
-        if !self.header_selected && self.file_entries.is_empty() {
-            self.header_selected = true;
-        } else if !self.header_selected && self.selected_index >= self.file_entries.len() {
-            self.selected_index = self.file_entries.len() - 1;
-        }
+        let last = self.file_entries.len().saturating_sub(1);
+        self.selected_index = self.selected_index.min(last);
         Ok(())
     }
 
@@ -1373,7 +1310,6 @@ mod tests {
     use crate::git::test_helpers::TestRepo;
 
     fn select_path(app: &mut App, path: &str) {
-        app.header_selected = false;
         app.selected_index = app
             .file_entries
             .iter()
@@ -1515,7 +1451,6 @@ mod tests {
         let tr = TestRepo::with_initial_commit();
         tr.write_file("hello.txt", "changed\n");
         let mut app = App::new(&tr.path_str()).unwrap();
-        app.header_selected = false;
         assert_eq!(app.active_panel, Panel::FileList);
         app.update(Message::SwitchPanel).unwrap();
         assert_eq!(app.active_panel, Panel::DiffView);
@@ -1587,7 +1522,6 @@ mod tests {
         app.update(Message::Refresh).unwrap();
 
         assert!(app.file_entries.is_empty());
-        assert!(app.header_selected);
         assert!(app.diff_state.is_none());
     }
 
@@ -1665,18 +1599,56 @@ mod tests {
     fn test_large_file_notice_goes_away_with_its_file() {
         let tr = TestRepo::with_initial_commit();
         tr.write_file("big.txt", &"x".repeat(LARGE_FILE_THRESHOLD as usize + 1));
+        tr.write_file("small.txt", "x\n");
 
         let mut app = App::new(&tr.path_str()).unwrap();
         assert!(app.large_file_skipped.is_some());
-        app.update(Message::MoveUp).unwrap();
-        assert!(app.header_selected);
-        assert!(app.large_file_skipped.is_none(), "moved to the header");
-
         app.update(Message::MoveDown).unwrap();
+        assert!(app.large_file_skipped.is_none(), "moved to another file");
+
+        app.update(Message::MoveUp).unwrap();
         assert!(app.large_file_skipped.is_some());
         std::fs::remove_file(tr.workdir().join("big.txt")).unwrap();
         app.update(Message::AutoRefresh).unwrap();
         assert!(app.large_file_skipped.is_none(), "file deleted");
+    }
+
+    #[test]
+    fn test_file_list_wraps_and_returns_from_an_opened_file() {
+        let tr = TestRepo::with_initial_commit();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            tr.write_file(name, name);
+        }
+        let mut app = App::new(&tr.path_str()).unwrap();
+        let selected = |app: &App| app.selected_file_entry().map(|e| e.path.clone());
+        let mut press = |message, expected: &str| {
+            app.update(message).unwrap();
+            assert_eq!(selected(&app).as_deref(), Some(expected), "{message:?}");
+            assert_eq!(app.diff_state.as_ref().unwrap().file_path, expected);
+        };
+        use Message::*;
+        press(MoveUp, "c.txt");
+        press(MoveDown, "a.txt");
+        press(MoveDown, "b.txt");
+
+        // hello.txt has no changes, so it isn't in the list
+        app.open_file("hello.txt".into()).unwrap();
+        assert_eq!(selected(&app), None);
+        std::fs::remove_file(tr.workdir().join("a.txt")).unwrap();
+        update_all(&mut app, &[AutoRefresh, SwitchPanel, MoveDown]);
+        assert_eq!(selected(&app).as_deref(), Some("b.txt"), "back to it");
+    }
+
+    #[test]
+    fn test_first_change_is_shown_without_a_key_press() {
+        let tr = TestRepo::with_initial_commit();
+        let mut app = App::new(&tr.path_str()).unwrap();
+        update_all(&mut app, &[Message::MoveDown, Message::SwitchPanel]);
+        assert_eq!(app.active_panel, Panel::FileList, "nothing to go to");
+
+        tr.write_file("agent.txt", "new\n");
+        app.update(Message::AutoRefresh).unwrap();
+        assert_eq!(right_side_text(&app), ["new"]);
     }
 
     #[test]

@@ -10,20 +10,6 @@ pub fn render_header(app: &App, frame: &mut Frame, area: Rect) {
     let branch = &app.branch_name;
     let file_count = app.file_entries.len();
 
-    let (ahead, behind) = app.ahead_behind;
-    let mut ab_parts = Vec::new();
-    if ahead > 0 {
-        ab_parts.push(format!("↑{ahead}"));
-    }
-    if behind > 0 {
-        ab_parts.push(format!("↓{behind}"));
-    }
-    let ab_str = if ab_parts.is_empty() {
-        String::new()
-    } else {
-        format!(" {}", ab_parts.join(" "))
-    };
-
     let worktree = app
         .repo
         .workdir()
@@ -45,7 +31,7 @@ pub fn render_header(app: &App, frame: &mut Frame, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("  {branch}{ab_str} "),
+            format!("  {branch} "),
             Style::default()
                 .fg(app.theme.black)
                 .bg(app.theme.cyan)

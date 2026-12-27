@@ -30,7 +30,6 @@ pub struct App {
     pub active_panel: Panel,
     pub diff_state: Option<DiffState>,
     pub branch_name: String,
-    pub ahead_behind: (usize, usize),
     pub should_quit: bool,
     pub status_message: Option<String>,
     /// The last refresh failed, so `status_message` holds its error
@@ -223,7 +222,6 @@ impl App {
     pub fn new(path: &str) -> Result<Self> {
         let repo = GitRepo::open(path)?;
         let branch_name = repo.branch_name();
-        let ahead_behind = repo.ahead_behind();
         let file_entries = repo.get_file_statuses()?;
         let theme = Theme::from_env();
         let highlighter = Highlighter::new(&theme.syntax_theme);
@@ -238,7 +236,6 @@ impl App {
             active_panel: Panel::FileList,
             diff_state: None,
             branch_name,
-            ahead_behind,
             should_quit: false,
             status_message: None,
             refresh_failed: false,
@@ -1291,7 +1288,6 @@ impl App {
             self.status_message = None;
         }
         self.branch_name = self.repo.branch_name();
-        self.ahead_behind = self.repo.ahead_behind();
         if let Some((path, status)) = prev {
             let same_entry = self
                 .file_entries

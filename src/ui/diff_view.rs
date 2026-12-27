@@ -11,7 +11,7 @@ use ratatui::Frame;
 pub fn render_left(app: &App, frame: &mut Frame, area: Rect) {
     let theme = &app.theme;
     let block = Block::default()
-        .title(" Index / HEAD ")
+        .title(" Before ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.fg_dim))
         .style(Style::default().bg(theme.bg));
@@ -106,19 +106,17 @@ pub fn render_right(app: &App, frame: &mut Frame, area: Rect) {
     let title = match &app.diff_state {
         Some(_) if app.is_selecting() => format!(" Selected {} ", app.selection_label()),
         Some(ds) => {
-            let panel_label = if ds.is_staged {
-                "Index"
-            } else {
-                "Working Tree"
-            };
+            // A new or unchanged file is shown alone, so there is no before
+            let side = if ds.is_one_sided() { "" } else { "After: " };
+            let staged = if ds.is_staged { " (staged)" } else { "" };
             let mode_info = if ds.hunks.is_empty() {
                 String::new()
             } else {
                 format!(" [hunk {}/{}]", ds.current_hunk + 1, ds.hunks.len())
             };
-            format!(" {panel_label}: {}{} ", ds.file_path, mode_info)
+            format!(" {side}{}{staged}{mode_info} ", ds.file_path)
         }
-        None => " Working Tree ".into(),
+        None => " After ".into(),
     };
 
     let block = Block::default()

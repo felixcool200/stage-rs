@@ -83,7 +83,7 @@ mod tests {
         let has_left_panel = |app: &App| {
             let mut terminal = Terminal::new(TestBackend::new(110, 12)).unwrap();
             terminal.draw(|frame| render(app, frame)).unwrap();
-            format!("{}", terminal.backend()).contains("Index / HEAD")
+            format!("{}", terminal.backend()).contains(" Before ")
         };
         assert!(!has_left_panel(&app), "new file");
 

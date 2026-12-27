@@ -43,7 +43,7 @@ pub fn render_header(app: &App, frame: &mut Frame, area: Rect) {
         ),
         Span::styled(review, Style::default().fg(app.theme.yellow)),
         Span::styled(
-            "  Space: commands  q: quit ",
+            "  Space: commands  Space q: quit ",
             Style::default().fg(app.theme.fg_dim),
         ),
     ]);

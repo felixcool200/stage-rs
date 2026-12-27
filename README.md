@@ -41,11 +41,10 @@ With several agents in separate worktrees, open one stage-rs in each. Comments a
 | `Shift+↑`/`↓`/`←`/`→` | Scroll the diff |
 | `PageUp`/`PageDown` | Scroll a page, or move the selection a page |
 | `→`/`Enter` | File list → diff |
-| `←` | Diff → file list |
+| `←`/`q`/`Esc` | Diff → file list; `q`/`Esc` also close lists and cancel a selection |
 | `Space` | Open commands menu |
 | `/` | Find a file, also one without changes, to read or comment on it |
-| `q` | Quit (or close an overlay) |
-| `Ctrl+C` | Quit |
+| `Space` `q`, `Ctrl+C` | Quit |
 
 ### Reviewing
 

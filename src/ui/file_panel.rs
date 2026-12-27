@@ -15,7 +15,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     };
 
     let block = Block::default()
-        .title(" Source Control ")
+        .title(" Files ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color))
         .style(Style::default().bg(app.theme.bg));

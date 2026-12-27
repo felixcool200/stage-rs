@@ -139,12 +139,6 @@ static FILE_LIST: &[Binding] = &[
         show_in_hint: true,
     },
     Binding {
-        keys: &[KeyBind::plain(Char('q'))],
-        label: "quit",
-        message: Quit,
-        show_in_hint: false,
-    },
-    Binding {
         keys: &[KeyBind::plain(Char(' '))],
         label: "commands",
         message: OpenWhichKey,
@@ -202,15 +196,13 @@ static DIFF_VIEW: &[Binding] = &[
         show_in_hint: true,
     },
     Binding {
-        keys: &[KeyBind::plain(Left)],
+        keys: &[
+            KeyBind::plain(Left),
+            KeyBind::plain(Esc),
+            KeyBind::plain(Char('q')),
+        ],
         label: "files",
         message: SwitchPanel,
-        show_in_hint: false,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Char('q'))],
-        label: "quit",
-        message: Quit,
         show_in_hint: false,
     },
     Binding {
@@ -565,16 +557,18 @@ mod tests {
     }
 
     #[test]
-    fn test_q_quits_in_filelist_and_diff() {
-        let q = key(KeyCode::Char('q'));
-        assert!(matches!(
-            resolve(InputContext::FileList, q),
-            Some(Message::Quit)
-        ));
-        assert!(matches!(
-            resolve(InputContext::DiffView, q),
-            Some(Message::Quit)
-        ));
+    fn test_q_and_esc_only_go_back() {
+        for code in [KeyCode::Char('q'), KeyCode::Esc] {
+            assert!(resolve(InputContext::FileList, key(code)).is_none());
+            assert!(matches!(
+                resolve(InputContext::DiffView, key(code)),
+                Some(Message::SwitchPanel)
+            ));
+            assert!(matches!(
+                resolve(InputContext::Select, key(code)),
+                Some(Message::CancelSelect)
+            ));
+        }
     }
 
     #[test]

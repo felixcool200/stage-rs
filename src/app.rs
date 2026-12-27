@@ -289,6 +289,7 @@ impl App {
                 ('l', "log", OpenGitLog),
                 ('r', "refresh", Refresh),
                 ('T', "next theme", CycleTheme),
+                ('q', "quit", Quit),
             ])
             .map(|(key, label, message)| WhichKeyEntry {
                 key,
@@ -408,7 +409,7 @@ impl App {
                 self.status_message = Some(format!("Refresh failed: {e}"));
                 return Ok(());
             }
-            self.status_message = Some("This worktree no longer exists (q to quit)".into());
+            self.status_message = Some("This worktree no longer exists (Space, q to quit)".into());
             self.file_entries.clear();
             self.selected_index = 0;
             self.active_panel = Panel::FileList;

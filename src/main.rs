@@ -12,7 +12,7 @@ mod ui;
 
 use app::{App, Overlay};
 use color_eyre::Result;
-use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{enable_raw_mode, EnterAlternateScreen};
 use std::path::Path;
@@ -176,6 +176,9 @@ fn poll_which_key(app: &mut App) -> Result<Option<app::Message>> {
     let entries = app.which_key.take().unwrap();
 
     if let crossterm::event::KeyCode::Char(ch) = key.code {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Ok((ch == 'c').then_some(app::Message::Quit));
+        }
         if let Some(entry) = entries.iter().find(|e| e.key == ch) {
             return Ok(Some(entry.message));
         }

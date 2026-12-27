@@ -12,7 +12,6 @@ stage-rs is made for watching an AI agent work: the agent stages, commits, and r
 - **Prompt history** — every prompt is saved, so you can mark what worked and look back at it
 - **Side-by-side diff view** with syntax highlighting, for staged, unstaged, and untracked files
 - **Auto-refresh** every 2 seconds — the selection follows the file you're looking at as it moves between sections
-- **Worktree switcher** — jump between the main worktree and every linked one
 - **Git log** with full side-by-side commit diffs
 - **Go to definition** — open `$EDITOR` at the line you are on, look things up there, and quit to come back to the review
 - **Git blame** annotations inline with diffs
@@ -31,6 +30,8 @@ cargo install --locked --path .
 stage-rs              # current directory
 stage-rs /path/to/repo
 ```
+
+With several agents in separate worktrees, open one stage-rs in each. Comments are kept per worktree.
 
 ### Navigation
 
@@ -68,7 +69,6 @@ Unsent comments survive a restart. Sent prompts are Markdown files in `~/.local/
 
 | Key | Action |
 |-----|--------|
-| `w` | Worktrees — pick one to view |
 | `l` | Git log |
 | `r` | Refresh |
 | `T` | Next theme |

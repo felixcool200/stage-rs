@@ -15,7 +15,6 @@ pub enum InputContext {
     Select,
     // Overlay contexts
     GitLog,
-    WorktreeList,
     CommitDetail,
     CommentList,
     PromptHistory,
@@ -267,33 +266,6 @@ static GIT_LOG: &[Binding] = &[
     },
 ];
 
-static WORKTREE_LIST: &[Binding] = &[
-    Binding {
-        keys: &[KeyBind::plain(Down)],
-        label: "navigate",
-        message: MoveDown,
-        show_in_hint: false,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Up)],
-        label: "navigate",
-        message: MoveUp,
-        show_in_hint: false,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Enter)],
-        label: "view",
-        message: SwitchWorktree,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Esc), KeyBind::plain(Char('q'))],
-        label: "close",
-        message: CloseOverlay,
-        show_in_hint: true,
-    },
-];
-
 static COMMIT_DETAIL: &[Binding] = &[
     Binding {
         keys: &[KeyBind::ctrl_code(Down)],
@@ -491,7 +463,6 @@ fn bindings_for(ctx: InputContext) -> &'static [Binding] {
         InputContext::FileList => FILE_LIST,
         InputContext::DiffView => DIFF_VIEW,
         InputContext::GitLog => GIT_LOG,
-        InputContext::WorktreeList => WORKTREE_LIST,
         InputContext::CommitDetail => COMMIT_DETAIL,
         InputContext::Select => SELECT,
         InputContext::CommentList => COMMENT_LIST,
@@ -574,7 +545,6 @@ mod tests {
         InputContext::FileList,
         InputContext::DiffView,
         InputContext::GitLog,
-        InputContext::WorktreeList,
         InputContext::CommitDetail,
         InputContext::Select,
         InputContext::CommentList,
@@ -754,7 +724,6 @@ mod tests {
     fn test_browsers_close_on_esc_and_q() {
         for ctx in [
             InputContext::GitLog,
-            InputContext::WorktreeList,
             InputContext::CommitDetail,
             InputContext::CommentList,
             InputContext::PromptHistory,
@@ -766,14 +735,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn test_worktree_list_enter_switches() {
-        assert!(matches!(
-            resolve(InputContext::WorktreeList, key(KeyCode::Enter)),
-            Some(Message::SwitchWorktree)
-        ));
     }
 
     #[test]

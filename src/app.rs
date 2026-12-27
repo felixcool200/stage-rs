@@ -4,7 +4,6 @@ use crate::keymap::InputContext;
 use crate::overlays::comment_draft::{CommentDraft, DraftAction};
 use crate::overlays::file_picker::{FilePickerState, PickerAction};
 use crate::overlays::prompt_history::{self, PromptHistoryState};
-use crate::overlays::worktree_list::WorktreeListState;
 use crate::review::{self, Comment, Store};
 use crate::syntax::Highlighter;
 use crate::theme::Theme;
@@ -136,7 +135,6 @@ pub enum Overlay {
         selected: usize,
         scroll: usize,
     },
-    WorktreeList(WorktreeListState),
     CommitDetail {
         hash: String,
         message: String,
@@ -192,8 +190,6 @@ pub enum Message {
     OpenEditor,
     // Read-only browsers
     OpenFilePicker,
-    OpenWorktreeList,
-    SwitchWorktree,
     OpenGitLog,
     ViewCommitDetail,
     PrevCommitDetail,
@@ -291,11 +287,6 @@ impl App {
             Panel::FileList if self.header_selected => {
                 // Repository-level views
                 entries.push(WhichKeyEntry {
-                    key: 'w',
-                    label: "worktrees",
-                    message: OpenWorktreeList,
-                });
-                entries.push(WhichKeyEntry {
                     key: 'l',
                     label: "log",
                     message: OpenGitLog,
@@ -377,8 +368,6 @@ impl App {
 
             // ── Read-only browsers ───────────────────────────────────────
             Message::OpenFilePicker => self.handle_open_file_picker(),
-            Message::OpenWorktreeList => self.handle_open_worktree_list(),
-            Message::SwitchWorktree => self.handle_switch_worktree()?,
             Message::OpenGitLog => self.handle_open_git_log(),
 
             // ── Commit detail ────────────────────────────────────────────
@@ -452,8 +441,7 @@ impl App {
                 self.status_message = Some(format!("Refresh failed: {e}"));
                 return Ok(());
             }
-            self.status_message =
-                Some("Worktree no longer exists (Space, w to view another)".into());
+            self.status_message = Some("This worktree no longer exists (q to quit)".into());
             self.file_entries.clear();
             self.selected_index = 0;
             self.header_selected = true;
@@ -939,57 +927,6 @@ impl App {
 
     // ── Browser handlers ─────────────────────────────────────────────────────
 
-    fn handle_open_worktree_list(&mut self) {
-        match WorktreeListState::open(&self.repo) {
-            Ok(state) => self.overlay = Overlay::WorktreeList(state),
-            Err(e) => self.status_message = Some(format!("Worktree list failed: {e}")),
-        }
-    }
-
-    /// Point the viewer at the worktree selected in the worktree list.
-    fn handle_switch_worktree(&mut self) -> Result<()> {
-        let Overlay::WorktreeList(state) = &self.overlay else {
-            return Ok(());
-        };
-        let Some(entry) = state.selected_entry().cloned() else {
-            return Ok(());
-        };
-        self.overlay = Overlay::None;
-        if entry.is_current {
-            return Ok(());
-        }
-        let switched = GitRepo::open(&entry.path.to_string_lossy()).and_then(|repo| {
-            let previous = std::mem::replace(&mut self.repo, repo);
-            self.refresh().inspect_err(|_| self.repo = previous)
-        });
-        match switched {
-            Ok(()) => {
-                self.diff_state = None;
-                self.blame_data = None;
-                self.blame_source = None;
-                self.large_file_skipped = None;
-                self.opened_file = None;
-                self.load_comments();
-                self.selected_index = 0;
-                self.header_selected = self.file_entries.is_empty();
-                self.active_panel = Panel::FileList;
-                self.load_selected_diff()?;
-                self.last_refresh = Instant::now();
-                self.status_message = Some(format!(
-                    "Viewing worktree {} ({})",
-                    entry.name, entry.branch
-                ));
-            }
-            Err(e) => {
-                self.status_message = Some(format!(
-                    "Cannot open worktree {}: {e}",
-                    entry.path.display()
-                ));
-            }
-        }
-        Ok(())
-    }
-
     fn handle_open_git_log(&mut self) {
         match self.repo.get_log(100) {
             Ok(entries) => {
@@ -1159,10 +1096,6 @@ impl App {
                 }
                 return Ok(());
             }
-            Overlay::WorktreeList(state) => {
-                state.move_up();
-                return Ok(());
-            }
             Overlay::CommentList { selected }
             | Overlay::PromptHistory(PromptHistoryState { selected, .. }) => {
                 if *selected > 0 {
@@ -1218,10 +1151,6 @@ impl App {
                         *scroll = selected.saturating_sub(19);
                     }
                 }
-                return Ok(());
-            }
-            Overlay::WorktreeList(state) => {
-                state.move_down();
                 return Ok(());
             }
             Overlay::CommentList { selected } => {
@@ -1667,7 +1596,6 @@ mod tests {
         // `rm -rf` leaves git's metadata behind, `git worktree remove` doesn't
         for remove_metadata in [false, true] {
             let tr = TestRepo::with_initial_commit();
-            tr.write_file("main.txt", "in the main worktree\n");
             let (_dir, wt_path) = tr.add_worktree("feature-wt");
             std::fs::write(wt_path.join("agent.txt"), "agent work\n").unwrap();
             let mut app = App::new(&wt_path.to_string_lossy()).unwrap();
@@ -1686,12 +1614,6 @@ mod tests {
             assert!(app.diff_state.is_none());
             let msg = app.status_message.as_deref().unwrap();
             assert!(msg.contains("no longer exists"), "{msg}");
-
-            // The way out: Space, w, Enter
-            assert!(app.build_which_key_entries().iter().any(|e| e.key == 'w'));
-            app.update(Message::OpenWorktreeList).unwrap();
-            app.update(Message::SwitchWorktree).unwrap();
-            assert!(app.file_entries.iter().any(|e| e.path == "main.txt"));
         }
     }
 
@@ -1853,65 +1775,6 @@ mod tests {
         app.update(OpenEditor).unwrap();
         assert!(app.pending_editor.is_none());
         assert_eq!(app.status_message.as_deref(), Some("gone.rs was deleted"));
-    }
-
-    // ── Read-only browsers ──
-
-    #[test]
-    fn test_switch_worktree_shows_its_changes() {
-        let tr = TestRepo::with_initial_commit();
-        let (_dir, wt_path) = tr.add_worktree("feature-wt");
-        std::fs::write(wt_path.join("agent.txt"), "from the other worktree\n").unwrap();
-        let mut app = App::new(&tr.path_str()).unwrap();
-        assert!(app.file_entries.is_empty());
-
-        app.update(Message::OpenWorktreeList).unwrap();
-        app.update(Message::MoveDown).unwrap();
-        app.update(Message::SwitchWorktree).unwrap();
-
-        assert!(!app.overlay.is_active());
-        assert_eq!(app.branch_name, "feature-wt");
-        assert_eq!(
-            std::fs::canonicalize(app.repo.workdir()).unwrap(),
-            std::fs::canonicalize(&wt_path).unwrap()
-        );
-        assert!(app.file_entries.iter().any(|e| e.path == "agent.txt"));
-        assert!(right_side_text(&app).contains(&"from the other worktree".to_string()));
-    }
-
-    #[test]
-    fn test_switch_to_unreadable_worktree_stays_on_current() {
-        let tr = TestRepo::with_initial_commit();
-        tr.write_file("hello.txt", "changed\n");
-        let (_dir, _wt_path) = tr.add_worktree("feature-wt");
-        let wt_index = tr.repo.path().join("worktrees/feature-wt/index");
-        std::fs::write(wt_index, "not an index").unwrap();
-        let mut app = App::new(&tr.path_str()).unwrap();
-        select_path(&mut app, "hello.txt");
-
-        app.update(Message::OpenWorktreeList).unwrap();
-        app.update(Message::MoveDown).unwrap();
-        app.update(Message::SwitchWorktree).unwrap();
-
-        let msg = app.status_message.as_deref().unwrap();
-        assert!(msg.starts_with("Cannot open worktree"), "{msg}");
-        assert_eq!(app.repo.workdir(), tr.workdir());
-        assert_eq!(app.selected_file_entry().unwrap().path, "hello.txt");
-        assert!(app.diff_state.is_some());
-    }
-
-    #[test]
-    fn test_switch_to_current_worktree_just_closes_list() {
-        let tr = TestRepo::with_initial_commit();
-        tr.write_file("hello.txt", "changed\n");
-        let mut app = App::new(&tr.path_str()).unwrap();
-        select_path(&mut app, "hello.txt");
-
-        app.update(Message::OpenWorktreeList).unwrap();
-        app.update(Message::SwitchWorktree).unwrap();
-
-        assert!(!app.overlay.is_active());
-        assert!(app.diff_state.is_some(), "view state is left alone");
     }
 
     // ── Review ──
@@ -2159,17 +2022,16 @@ mod tests {
     fn test_comments_belong_to_their_worktree() {
         let tr = TestRepo::with_initial_commit();
         tr.write_file("main.txt", "main\n");
-        let (_dir, _wt_path) = tr.add_worktree("feature-wt");
+        let (_dir, wt_path) = tr.add_worktree("feature-wt");
         let data = tempfile::TempDir::new().unwrap();
         let mut app = review_app(&tr.path_str(), &data);
         use Message::*;
         update_all(&mut app, &[SwitchPanel, StartSelect]);
         write_comment(&mut app, "about main");
 
-        update_all(&mut app, &[OpenWorktreeList, MoveDown, SwitchWorktree]);
-        assert!(app.comments.is_empty());
-        update_all(&mut app, &[OpenWorktreeList, MoveUp, SwitchWorktree]);
-        assert_eq!(app.comments.len(), 1);
+        let other = review_app(&wt_path.to_string_lossy(), &data);
+        assert!(other.comments.is_empty());
+        assert_eq!(review_app(&tr.path_str(), &data).comments.len(), 1);
     }
 
     #[test]

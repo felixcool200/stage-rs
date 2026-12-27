@@ -19,7 +19,7 @@ cargo fmt                          # Format
 
 stage-rs is for reviewing code written by AI agents. The reviewer reads diffs, comments on lines, and copies the comments out as one prompt for the agent.
 
-It is a **read-only** viewer of the repository. An AI agent (or the user, in another terminal) stages, commits, stashes, rebases, and resolves conflicts; stage-rs shows the result. Do not add features that write to the repository, index, refs, or working tree. Switching which worktree is being viewed is fine — it only changes what the viewer reads. `o` opens `$EDITOR` to look up definitions; what the user does there is up to them, so stage-rs needs no language server of its own. Reviews are stored under `$XDG_DATA_HOME/stage-rs` (normally `~/.local/share/stage-rs`), never in the repository.
+It is a **read-only** viewer of the repository. An AI agent (or the user, in another terminal) stages, commits, stashes, rebases, and resolves conflicts; stage-rs shows the result. Do not add features that write to the repository, index, refs, or working tree. `o` opens `$EDITOR` to look up definitions; what the user does there is up to them, so stage-rs needs no language server of its own. Reviews are stored under `$XDG_DATA_HOME/stage-rs` (normally `~/.local/share/stage-rs`), never in the repository.
 
 ## Architecture
 
@@ -39,10 +39,10 @@ When an overlay is active, `event.rs` picks that overlay's `InputContext`; other
 ### Key modules
 
 - **`app.rs`** — Central state (`App` struct), `Message` enum, `Overlay` enum for modal popups, and `DiffState` for diff navigation. This is the largest file and the heart of the app.
-- **`git/`** — All git2 interactions behind a `GitRepo` wrapper, all read-only. `diff.rs` computes side-by-side diffs using the `similar` crate. `log.rs` has commit log, blame, and commit diff. `status.rs` builds the file list. `worktree.rs` lists the main and linked worktrees. `test_helpers.rs` (cfg(test) only) provides the `TestRepo` fixture used across the suite.
+- **`git/`** — All git2 interactions behind a `GitRepo` wrapper, all read-only. `diff.rs` computes side-by-side diffs using the `similar` crate. `log.rs` has commit log, blame, and commit diff. `status.rs` builds the file list. `test_helpers.rs` (cfg(test) only) provides the `TestRepo` fixture used across the suite.
 - **`review.rs`** — `Comment` (line range, quoted code, text), `build_prompt`, and `Store`, which keeps unsent comments as JSON per worktree and sent prompts as Markdown files with metadata on top. `App::new` uses a dummy store in tests; set `app.store` to a temp dir when a test saves anything.
 - **`text_input.rs`** — Multi-line text editing for the comment box.
-- **`overlays/`** — Overlays that own their renderer, and their state where they have any: `comment_draft.rs`, `comment_list.rs`, `file_picker.rs`, `prompt_history.rs`, `worktree_list.rs`. Other overlays still live inline in `app.rs` / `ui/popup.rs`.
+- **`overlays/`** — Overlays that own their renderer, and their state where they have any: `comment_draft.rs`, `comment_list.rs`, `file_picker.rs`, `prompt_history.rs`. Other overlays still live inline in `app.rs` / `ui/popup.rs`.
 - **`keymap.rs`** — Table-driven key resolution with `InputContext` (FileList, DiffView, Select, plus one per overlay) determining which bindings are active. Hint lines in the UI are derived from the same tables.
 - **`ui/`** — Pure rendering. Two-panel layout: file list (30 cols fixed) + side-by-side diff (50/50 split, or only the new side for new and unchanged files). Overlays render on top via `popup.rs`. `diff_view.rs` also renders blame annotations.
 - **`theme.rs`** — Color theme system (default, Dracula). `Theme` struct defines all palette colors and diff backgrounds.
@@ -50,11 +50,11 @@ When an overlay is active, `event.rs` picks that overlay's `InputContext`; other
 
 ### Testing
 
-Tests live in `#[cfg(test)] mod tests` blocks beside the code they exercise. Unit tests on pure functions live in `git/diff.rs`, `keymap.rs`, `review.rs`, `text_input.rs`, and `syntax.rs`. Integration tests in `git/status.rs`, `git/log.rs`, `git/worktree.rs`, `overlays/`, and `app.rs` drive a real `git2::Repository` via `git/test_helpers.rs::TestRepo` — a `tempfile::TempDir` + `Repository::init` with user config preset. Use `TestRepo::with_initial_commit()` when a test needs an existing HEAD; use `TestRepo::new()` for a repo with no commits yet. Because the app never writes, tests set up repository state themselves: `TestRepo::add_worktree()` creates linked worktrees. The TUI rendering layer (`ui/`) has a few tests in `ui.rs`, which draw to a `TestBackend`.
+Tests live in `#[cfg(test)] mod tests` blocks beside the code they exercise. Unit tests on pure functions live in `git/diff.rs`, `keymap.rs`, `review.rs`, `text_input.rs`, `syntax.rs`, and `overlays/`. Integration tests in `git/status.rs`, `git/log.rs`, and `app.rs` drive a real `git2::Repository` via `git/test_helpers.rs::TestRepo` — a `tempfile::TempDir` + `Repository::init` with user config preset. Use `TestRepo::with_initial_commit()` when a test needs an existing HEAD; use `TestRepo::new()` for a repo with no commits yet. Because the app never writes, tests set up repository state themselves: `TestRepo::add_worktree()` creates linked worktrees. The TUI rendering layer (`ui/`) has a few tests in `ui.rs`, which draw to a `TestBackend`.
 
 ### Following external changes
 
-The viewer only learns about changes by polling: auto-refresh runs every 2 sec, but pauses while an overlay, the which-key popup, or the comment box is open, and while lines are being selected. On refresh the selection follows the selected file by path (and status section when the file appears twice), so the view doesn't jump when the agent stages or commits something. A conflicted file is shown as a regular diff against HEAD, markers included. A failed refresh is shown in the status bar and never exits the app; if the viewed worktree was deleted, the view is emptied and the user can switch to another worktree.
+The viewer only learns about changes by polling: auto-refresh runs every 2 sec, but pauses while an overlay, the which-key popup, or the comment box is open, and while lines are being selected. On refresh the selection follows the selected file by path (and status section when the file appears twice), so the view doesn't jump when the agent stages or commits something. A conflicted file is shown as a regular diff against HEAD, markers included. A failed refresh is shown in the status bar and never exits the app; if the viewed worktree was deleted, the view is emptied.
 
 ### Clipboard
 
@@ -63,7 +63,7 @@ Prompts are copied by piping them to system clipboard tools (`wl-copy`, `xclip`,
 ## Dependencies
 
 - **ratatui 0.29** + **crossterm 0.28** — TUI framework and terminal backend
-- **git2 0.19** — libgit2 bindings (all git operations). It has no `Repository::commondir`; `git/worktree.rs` derives it from the linked worktree's gitdir path instead.
+- **git2 0.19** — libgit2 bindings (all git operations).
 - **similar 2** — Text diffing engine (with `text` feature)
 - **color-eyre 0.6** — Error handling
 - **serde 1** + **serde_json 1** — Storage of unsent review comments
@@ -73,8 +73,7 @@ Prompts are copied by piping them to system clipboard tools (`wl-copy`, `xclip`,
 
 ## Special patterns to know
 
-- `Overlay` variants: GitLog, WorktreeList, CommitDetail, CommentList, PromptHistory, FilePicker. Each has an `InputContext` in `keymap.rs` and a renderer in `ui/popup.rs` or `overlays/`.
+- `Overlay` variants: GitLog, CommitDetail, CommentList, PromptHistory, FilePicker. Each has an `InputContext` in `keymap.rs` and a renderer in `ui/popup.rs` or `overlays/`.
 - `DiffLine.content` has tabs expanded for display. Use `source()` for text that leaves the app, and `line_no` for file line numbers; display rows are not file lines.
 - `App.pending_editor` is set by `Message::OpenEditor`; the main loop then hands the terminal to `$EDITOR` and takes it back when it exits.
 - `App.opened_file` is a file from the file picker without changes. While it is set, it is shown instead of the selected entry; moving in the file list clears it.
-- Switching worktree replaces `App.repo` with a `GitRepo` opened at the new path and resets view state.

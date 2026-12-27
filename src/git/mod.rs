@@ -3,7 +3,6 @@ mod log;
 mod status;
 #[cfg(test)]
 pub(crate) mod test_helpers;
-mod worktree;
 
 use color_eyre::Result;
 use git2::Repository;
@@ -13,7 +12,6 @@ pub use diff::{compute_diff, DiffLine, DiffLineKind, Hunk};
 pub(crate) use log::format_timestamp;
 pub use log::{BlameLine, CommitDiffResult, LogEntry};
 pub use status::{ChangeKind, FileEntry, FileStatus};
-pub use worktree::WorktreeEntry;
 
 /// Short name of the branch HEAD points at, or "(detached 1234567)".
 fn head_name(repo: &Repository) -> String {
@@ -78,10 +76,6 @@ impl GitRepo {
         self.repo
             .workdir()
             .expect("bare repositories not supported")
-    }
-
-    pub fn list_worktrees(&self) -> Result<Vec<WorktreeEntry>> {
-        worktree::list_worktrees(&self.repo)
     }
 }
 

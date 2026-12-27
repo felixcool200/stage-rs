@@ -35,9 +35,6 @@ pub fn render(app: &App, frame: &mut Frame) {
         } => {
             render_git_log(frame, entries, *selected, *scroll, theme);
         }
-        Overlay::WorktreeList(state) => {
-            crate::overlays::worktree_list::render(state, theme, frame);
-        }
         Overlay::CommitDetail { .. } => {
             render_commit_detail(app, frame);
         }

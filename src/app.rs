@@ -6,7 +6,7 @@ use crate::keymap::InputContext;
 use crate::overlays::comment_draft::{CommentDraft, DraftAction};
 use crate::overlays::file_picker::{FilePickerState, PickerAction};
 use crate::overlays::prompt_history::{self, PromptHistoryState};
-use crate::review::{self, Comment, Store};
+use crate::review::{self, Comment, SavedPrompt, Store};
 use crate::syntax::Highlighter;
 use crate::theme::Theme;
 use color_eyre::{eyre::ensure, Result};
@@ -821,14 +821,22 @@ impl App {
 
     /// Put all comments on the clipboard as one prompt, and move them from the
     /// unsent list to the history.
+    /// Without new comments, copy the last prompt again: something else may
+    /// have replaced it on the clipboard.
     fn handle_copy_review_prompt(&mut self) {
+        let worktree = self.repo.workdir().to_string_lossy().into_owned();
+        let worktree = worktree.trim_end_matches('/');
         if self.comments.is_empty() {
-            self.status_message = Some(NO_COMMENTS.into());
+            self.status_message = Some(match self.store.prompts() {
+                Ok(prompts) => prompts
+                    .iter()
+                    .find(|p| p.get("worktree") == worktree)
+                    .map_or(NO_COMMENTS.into(), |last| self.copy_again(last)),
+                Err(e) => format!("Cannot load prompts: {e}"),
+            });
             return;
         }
         let sent = self.comments.clone();
-        let worktree = self.repo.workdir().to_string_lossy().into_owned();
-        let worktree = worktree.trim_end_matches('/');
         let prompt = review::build_prompt(&sent, worktree, &self.branch_name);
         let head = self.repo.head_oid().map(|oid| oid.to_string());
         let meta = [
@@ -850,7 +858,10 @@ impl App {
         let copied = (self.clipboard)(&prompt);
         self.overlay = Overlay::None;
         self.status_message = Some(match copied {
-            Ok(()) => format!("Copied a prompt with {}", review::count_label(sent.len())),
+            Ok(()) => format!(
+                "Copied a prompt with {} (Space p: copy again)",
+                review::count_label(sent.len())
+            ),
             Err(e) => format!("{e}. The prompt is in {}", saved.file.display()),
         });
         if let Err(e) = self.change_comments(|comments| comments.retain(|c| !sent.contains(c))) {
@@ -871,10 +882,19 @@ impl App {
             return;
         };
         if let Some(entry) = state.selected_entry() {
-            self.status_message = Some(match (self.clipboard)(&entry.prompt) {
-                Ok(()) => "Copied the prompt again".into(),
-                Err(e) => format!("{e}. The prompt is in {}", entry.file.display()),
-            });
+            self.status_message = Some(self.copy_again(entry));
+        }
+    }
+
+    /// Copy a prompt that was sent before. Returns what to tell the user.
+    fn copy_again(&self, saved: &SavedPrompt) -> String {
+        let count = saved.get("comments").parse().unwrap_or(0);
+        match (self.clipboard)(&saved.prompt) {
+            Ok(()) => format!(
+                "Copied the prompt with {} again",
+                review::count_label(count)
+            ),
+            Err(e) => format!("{e}. The prompt is in {}", saved.file.display()),
         }
     }
 
@@ -1690,7 +1710,7 @@ mod tests {
         assert!(app.comments.is_empty());
         assert_eq!(
             app.status_message.as_deref(),
-            Some("Copied a prompt with 2 comments")
+            Some("Copied a prompt with 2 comments (Space p: copy again)")
         );
 
         update_all(&mut app, &[OpenPromptHistory, MarkWorked]);
@@ -1873,6 +1893,36 @@ mod tests {
         let other = review_app(&wt_path.to_string_lossy(), &data);
         assert!(other.comments.is_empty());
         assert_eq!(review_app(&tr.path_str(), &data).comments.len(), 1);
+    }
+
+    #[test]
+    fn test_copying_again_repeats_the_last_prompt_of_this_worktree() {
+        let tr = TestRepo::with_initial_commit();
+        tr.write_file("a.txt", "a\n");
+        let (_dir, wt_path) = tr.add_worktree("feature-wt");
+        let data = tempfile::TempDir::new().unwrap();
+        let mut app = review_app(&tr.path_str(), &data);
+        use Message::*;
+        update_all(&mut app, &[SwitchPanel, StartSelect]);
+        write_comment(&mut app, "Why?");
+        app.update(CopyReviewPrompt).unwrap();
+        let prompt = COPIED.take();
+
+        // Also after a restart
+        for mut app in [app, review_app(&tr.path_str(), &data)] {
+            app.update(CopyReviewPrompt).unwrap();
+            assert_eq!(COPIED.take(), prompt);
+            assert_eq!(
+                app.status_message.as_deref(),
+                Some("Copied the prompt with 1 comment again")
+            );
+            assert_eq!(app.store.prompts().unwrap().len(), 1, "not saved twice");
+        }
+
+        let mut other = review_app(&wt_path.to_string_lossy(), &data);
+        other.update(CopyReviewPrompt).unwrap();
+        assert_eq!(COPIED.take(), "");
+        assert_eq!(other.status_message.as_deref(), Some(NO_COMMENTS));
     }
 
     #[test]

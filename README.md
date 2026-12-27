@@ -55,7 +55,7 @@ With several agents in separate worktrees, open one stage-rs in each. Comments a
 | Key | Action |
 |-----|--------|
 | `Space` `c` | List comments: go to (`Enter`), edit (`e`), delete (`d`) |
-| `Space` `p` | Copy the review prompt, and move its comments to the history |
+| `Space` `p` | Copy the review prompt, and move its comments to the history. Without new comments, it copies the last prompt again |
 | `Space` `h` | Prompt history: copy again (`y`), mark as worked (`+`) or not (`-`) |
 
 To see what a function does, press `o` on its line. That opens `$EDITOR` there; in Helix, put the cursor on the name (`/name`, `Enter`), then `gd` goes to the definition and `Ctrl-o` back. When you quit the editor, the review is as you left it.

@@ -3,7 +3,7 @@ use crate::git::{DiffLine, DiffLineKind};
 use crate::keymap::{self, InputContext};
 use crate::syntax;
 use crate::theme::Theme;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -45,7 +45,7 @@ pub fn render_left(app: &App, frame: &mut Frame, area: Rect) {
         .take(visible_height)
         .map(|(i, dl)| {
             let highlight = get_line_highlight(ds, i, is_focused);
-            let line_num = line_number(dl);
+            let line_num = line_number(app, ds, i, dl);
             let (num_style, text_style) = line_styles(&dl.kind, &highlight, theme);
 
             let mut spans = Vec::new();
@@ -70,6 +70,27 @@ pub fn render_left(app: &App, frame: &mut Frame, area: Rect) {
 
     let paragraph = Paragraph::new(lines).block(block);
     frame.render_widget(paragraph, area);
+    highlight_selection(ds, theme, frame, area);
+}
+
+/// Colour the selected rows from border to border, so that blank lines and the
+/// side without text show up as selected too.
+fn highlight_selection(ds: &DiffState, theme: &Theme, frame: &mut Frame, panel: Rect) {
+    let Some(selection) = &ds.selection else {
+        return;
+    };
+    let inner = panel.inner(Margin::new(1, 1));
+    for (y, row) in inner.rows().zip(ds.scroll..) {
+        if row == selection.cursor {
+            frame
+                .buffer_mut()
+                .set_style(y, Style::default().bg(theme.selection_cursor_bg));
+        } else if selection.rows().contains(&row) {
+            frame
+                .buffer_mut()
+                .set_style(y, Style::default().bg(theme.selection_bg));
+        }
+    }
 }
 
 pub fn render_right(app: &App, frame: &mut Frame, area: Rect) {
@@ -86,9 +107,16 @@ pub fn render_right(app: &App, frame: &mut Frame, area: Rect) {
 fn render_right_diff(app: &App, frame: &mut Frame, area: Rect) {
     let theme = &app.theme;
     let is_focused = app.active_panel == Panel::DiffView;
-    let border_color = if is_focused { theme.cyan } else { theme.fg_dim };
+    let border_color = if app.is_selecting() {
+        theme.yellow
+    } else if is_focused {
+        theme.cyan
+    } else {
+        theme.fg_dim
+    };
 
     let title = match &app.diff_state {
+        Some(_) if app.is_selecting() => format!(" Selected {} ", app.selection_label()),
         Some(ds) => {
             let panel_label = if ds.is_staged {
                 "Index"
@@ -151,7 +179,7 @@ fn render_right_diff(app: &App, frame: &mut Frame, area: Rect) {
         .map(|(i, dl)| {
             let highlight = get_line_highlight(ds, i, is_focused);
 
-            let line_num = line_number(dl);
+            let line_num = line_number(app, ds, i, dl);
             let (num_style, text_style) = line_styles(&dl.kind, &highlight, theme);
 
             let mut spans = vec![Span::styled(line_num, num_style)];
@@ -167,6 +195,7 @@ fn render_right_diff(app: &App, frame: &mut Frame, area: Rect) {
 
     let paragraph = Paragraph::new(lines).block(block);
     frame.render_widget(paragraph, main_area);
+    highlight_selection(ds, theme, frame, main_area);
 
     super::overview_bar::render(
         frame,
@@ -178,23 +207,36 @@ fn render_right_diff(app: &App, frame: &mut Frame, area: Rect) {
     );
 }
 
-/// The file's own line number, or blank padding for a spacer.
-fn line_number(dl: &DiffLine) -> String {
-    match dl.line_no {
-        Some(n) => format!("{n:>4} "),
-        None => " ".repeat(5),
-    }
+/// The file's own line number, blank for a spacer, and a dot if there is a
+/// review comment on the line.
+fn line_number(app: &App, ds: &DiffState, row: usize, dl: &DiffLine) -> String {
+    let Some(n) = dl.line_no else {
+        return " ".repeat(5);
+    };
+    let is_left = std::ptr::eq(dl, &ds.left_lines[row]);
+    let commented = app.comments.iter().any(|c| {
+        c.removed == is_left && c.covers(&ds.file_path, &ds.left_lines[row], &ds.right_lines[row])
+    });
+    format!("{n:>4}{}", if commented { '●' } else { ' ' })
 }
 
 #[derive(PartialEq, Eq)]
 enum LineHighlight {
     None,
     CurrentHunk,
+    Selected,
 }
 
 fn get_line_highlight(ds: &DiffState, display_row: usize, is_focused: bool) -> LineHighlight {
     if !is_focused {
         return LineHighlight::None;
+    }
+    if let Some(selection) = &ds.selection {
+        return if selection.rows().contains(&display_row) {
+            LineHighlight::Selected
+        } else {
+            LineHighlight::None
+        };
     }
     match ds.hunks.get(ds.current_hunk) {
         Some(hunk)
@@ -412,6 +454,18 @@ fn truncate_str(s: &str, max_len: usize) -> String {
 
 fn line_styles(kind: &DiffLineKind, highlight: &LineHighlight, theme: &Theme) -> (Style, Style) {
     let (bg, change_bg_boost) = match highlight {
+        LineHighlight::Selected => {
+            let style = Style::default().bg(theme.selection_bg);
+            let fg = match kind {
+                DiffLineKind::Removed => theme.red,
+                DiffLineKind::Added => theme.green,
+                DiffLineKind::Equal | DiffLineKind::Spacer => theme.fg,
+            };
+            return (
+                style.fg(theme.yellow).add_modifier(Modifier::BOLD),
+                style.fg(fg),
+            );
+        }
         LineHighlight::CurrentHunk => (theme.diff_hunk_bg, true),
         LineHighlight::None => (theme.bg, false),
     };

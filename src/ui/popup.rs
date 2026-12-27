@@ -16,6 +16,16 @@ pub fn render(app: &App, frame: &mut Frame) {
         return;
     }
 
+    if let Some(draft) = &app.draft {
+        // Screen row of the selection: below the header and the panel border
+        let row = app.diff_state.as_ref().map_or(0, |ds| {
+            let last = ds.selection.map_or(0, |s| s.rows().end);
+            last.saturating_sub(ds.scroll) + 1
+        });
+        crate::overlays::comment_draft::render(draft, row as u16, theme, frame);
+        return;
+    }
+
     match &app.overlay {
         Overlay::None => {}
         Overlay::GitLog {
@@ -36,6 +46,15 @@ pub fn render(app: &App, frame: &mut Frame) {
         }
         Overlay::CommitDetail { .. } => {
             render_commit_detail(app, frame);
+        }
+        Overlay::CommentList { selected } => {
+            crate::overlays::comment_list::render(&app.comments, *selected, theme, frame);
+        }
+        Overlay::FilePicker(state) => {
+            crate::overlays::file_picker::render(state, theme, frame);
+        }
+        Overlay::PromptHistory(state) => {
+            crate::overlays::prompt_history::render(state, theme, frame);
         }
     }
 }

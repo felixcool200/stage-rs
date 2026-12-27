@@ -1,13 +1,15 @@
 # stage-rs
 
-A fast, read-only git viewer with side-by-side diffs, built in Rust.
+Review code written by AI agents, from the terminal. Built in Rust.
 
-stage-rs is made for watching an AI agent work: the agent stages, commits, and resolves conflicts; stage-rs shows you what changed, as it happens. It never writes to your repository.
+stage-rs is made for watching an AI agent work: the agent stages, commits, and resolves conflicts; stage-rs shows you what changed, as it happens. Select the lines you have something to say about, write a comment, and copy the whole review out as one prompt for the agent. It never writes to your repository.
 
 ![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)
 
 ## Features
 
+- **Review comments** on any lines of a diff, turned into a prompt with file, line numbers, and the quoted code
+- **Prompt history** — every prompt is saved, so you can mark what worked and look back at it
 - **Side-by-side diff view** with syntax highlighting, for staged, unstaged, and untracked files
 - **Auto-refresh** every 2 seconds — the selection follows the file you're looking at as it moves between sections
 - **Worktree switcher** — jump between the main worktree and every linked one
@@ -36,14 +38,32 @@ stage-rs /path/to/repo
 
 | Key | Action |
 |-----|--------|
-| `↑`/`↓` | Navigate files / jump between hunks |
+| `↑`/`↓` | Navigate files / jump between hunks (or scroll, if there is only one) |
 | `Shift+↑`/`↓`/`←`/`→` | Scroll the diff |
+| `PageUp`/`PageDown` | Scroll a page, or move the selection a page |
 | `→`/`Enter` | File list → diff |
 | `←` | Diff → file list |
 | `Space` | Open commands menu |
 | `/` | Filter file list |
 | `q` | Quit (or close an overlay / leave the conflict view) |
 | `Ctrl+C` | Quit |
+
+### Reviewing
+
+1. Press `Enter` in a diff to start selecting at the current hunk, or at the top of the screen if you have scrolled away from it. You can select any line, changed or not. `↑`/`↓` moves the line, `Shift+↑`/`↓` selects more lines. The footer says `SELECT` with the lines you have; outside this mode, `Shift+↑`/`↓` only scrolls.
+2. Press `Enter` again, write a question or a request, and press `Enter` to save it (`Alt+Enter` for a new line). Commented lines get a `●`.
+3. When you are done, press `Space` then `p`. All comments are copied as one prompt; paste it to the agent.
+
+| Key | Action |
+|-----|--------|
+| `Space` `f` | Open any file, also one without changes, to read or comment on it |
+| `Space` `c` | List comments: go to (`Enter`), edit (`e`), delete (`d`) |
+| `Space` `p` | Copy the review prompt, and move its comments to the history |
+| `Space` `h` | Prompt history: copy again (`y`), mark as worked (`+`) or not (`-`) |
+
+Auto-refresh pauses while you select and write, so the code doesn't move under you.
+
+Unsent comments survive a restart. Sent prompts are Markdown files in `~/.local/share/stage-rs/prompts` (or under `$XDG_DATA_HOME`), with the branch, commit, and result at the top. You can add your own notes there, or ask an agent to look for patterns in what worked.
 
 ### Commands (Space on the Repository row)
 

@@ -23,6 +23,11 @@ pub struct Theme {
     pub diff_hunk_bg: Color,
     pub diff_viewport_bg: Color,
 
+    /// Lines selected for a review comment, and selected rows in review lists
+    pub selection_bg: Color,
+    /// The row the selection cursor is on
+    pub selection_cursor_bg: Color,
+
     // Conflict
     pub conflict_ours_bg: Color,
     pub conflict_theirs_bg: Color,
@@ -68,6 +73,8 @@ impl Theme {
             diff_removed_bg_bright: Color::Rgb(60, 20, 20),
             diff_hunk_bg: Color::Rgb(30, 30, 50),
             diff_viewport_bg: Color::Rgb(30, 30, 40),
+            selection_bg: Color::Rgb(45, 60, 115),
+            selection_cursor_bg: Color::Rgb(70, 95, 175),
 
             conflict_ours_bg: Color::Rgb(10, 40, 50),
             conflict_theirs_bg: Color::Rgb(40, 10, 50),
@@ -98,6 +105,8 @@ impl Theme {
             diff_removed_bg_bright: Color::Rgb(75, 30, 30),
             diff_hunk_bg: Color::Rgb(44, 47, 75),
             diff_viewport_bg: Color::Rgb(44, 47, 60),
+            selection_bg: Color::Rgb(70, 78, 130),
+            selection_cursor_bg: Color::Rgb(95, 108, 180),
 
             conflict_ours_bg: Color::Rgb(20, 50, 65),
             conflict_theirs_bg: Color::Rgb(55, 20, 60),

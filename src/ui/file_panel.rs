@@ -105,9 +105,14 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
             String::new()
         };
 
+        let comments = match app.comments.iter().filter(|c| c.path == entry.path).count() {
+            0 => String::new(),
+            n => format!("●{n} "),
+        };
         let first_line = Line::from(vec![
             Span::raw("  "),
             Span::styled(format!("{label} "), Style::default().fg(status_color)),
+            Span::styled(comments, Style::default().fg(app.theme.yellow)),
             Span::styled(filename, Style::default().fg(app.theme.fg)),
         ]);
 

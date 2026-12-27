@@ -178,7 +178,7 @@ pub fn get_blame(repo: &Repository, path: &str) -> Result<Vec<BlameLine>> {
     Ok(lines)
 }
 
-fn format_timestamp(secs: i64) -> String {
+pub(crate) fn format_timestamp(secs: i64) -> String {
     // Simple timestamp formatting without chrono dependency
     // Unix epoch: 1970-01-01
     let days = secs / 86400;

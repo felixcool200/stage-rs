@@ -3,8 +3,13 @@ use crate::conflict::parse_conflicts;
 use crate::git::{
     self, BlameLine, BranchEntry, DiffLine, FileEntry, FileStatus, GitRepo, Hunk, LogEntry,
 };
+use crate::keymap::InputContext;
+use crate::overlays::comment_draft::{CommentDraft, DraftAction};
+use crate::overlays::file_picker::{matches_filter, FilePickerState, PickerAction};
+use crate::overlays::prompt_history::{self, PromptHistoryState};
 use crate::overlays::stash_list::StashListState;
 use crate::overlays::worktree_list::WorktreeListState;
+use crate::review::{self, Comment, Store};
 use crate::syntax::Highlighter;
 use crate::theme::Theme;
 use color_eyre::Result;
@@ -15,6 +20,8 @@ use std::time::Instant;
 /// Files larger than this (1 MB) require explicit confirmation to diff.
 const LARGE_FILE_THRESHOLD: u64 = 1_048_576;
 
+const NO_COMMENTS: &str = "No review comments (Enter on a diff to select lines)";
+
 // Re-export for other modules that import from crate::app
 pub use crate::conflict::ConflictState;
 
@@ -24,6 +31,9 @@ pub struct App {
     pub selected_index: usize,
     /// Whether the "Repository" header is selected (above all files)
     pub header_selected: bool,
+    /// A file opened with the file picker, shown instead of the selected entry.
+    /// It usually has no changes, so it isn't in `file_entries`.
+    pub opened_file: Option<String>,
     pub active_panel: Panel,
     pub diff_state: Option<DiffState>,
     pub branch_name: String,
@@ -55,6 +65,13 @@ pub struct App {
     pub large_file_skipped: Option<(String, u64, bool)>,
     /// Large file the user chose to load anyway (path, is_staged)
     pub large_file_approved: Option<(String, bool)>,
+    /// Where review comments and sent prompts are kept (outside the repository)
+    pub store: Store,
+    /// Review comments on this worktree that haven't been sent yet
+    pub comments: Vec<Comment>,
+    /// The comment being written (None = text box closed)
+    pub draft: Option<CommentDraft>,
+    clipboard: fn(&str) -> Result<()>,
 }
 
 pub struct DiffState {
@@ -73,6 +90,33 @@ pub struct DiffState {
     pub h_scroll: usize,
     /// Hash of the old and new content, to skip diffing unchanged files
     pub content_hash: u64,
+    /// Rows selected for a review comment (None = not selecting)
+    pub selection: Option<Selection>,
+}
+
+impl DiffState {
+    /// Whether the old side has nothing the new side doesn't: a new file, or
+    /// one without changes.
+    pub fn is_one_sided(&self) -> bool {
+        self.hunks.is_empty()
+            || self
+                .left_lines
+                .iter()
+                .all(|l| l.kind == git::DiffLineKind::Spacer)
+    }
+}
+
+/// Selected display rows. The cursor moves; the anchor stays where it began.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selection {
+    pub anchor: usize,
+    pub cursor: usize,
+}
+
+impl Selection {
+    pub fn rows(&self) -> std::ops::Range<usize> {
+        self.anchor.min(self.cursor)..self.anchor.max(self.cursor) + 1
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +153,12 @@ pub enum Overlay {
         log_entries: Vec<LogEntry>,
         log_selected: usize,
     },
+    /// Unsent review comments (the list itself is `App::comments`)
+    CommentList {
+        selected: usize,
+    },
+    PromptHistory(PromptHistoryState),
+    FilePicker(FilePickerState),
 }
 
 impl Overlay {
@@ -132,6 +182,8 @@ pub struct WhichKeyEntry {
 pub enum Message {
     MoveUp,
     MoveDown,
+    PageUp,
+    PageDown,
     ScrollLeft,
     ScrollRight,
     PrevHunk,
@@ -145,6 +197,7 @@ pub enum Message {
     StartFilter,
     ClearFilter,
     // Read-only browsers
+    OpenFilePicker,
     OpenStashList,
     OpenBranchList,
     OpenWorktreeList,
@@ -157,6 +210,22 @@ pub enum Message {
     NextHunkCommitDetail,
     // Which-key
     OpenWhichKey,
+    // Review
+    StartSelect,
+    SelectUp,
+    SelectDown,
+    ExtendUp,
+    ExtendDown,
+    CancelSelect,
+    WriteComment,
+    OpenCommentList,
+    GoToComment,
+    EditComment,
+    DeleteComment,
+    CopyReviewPrompt,
+    OpenPromptHistory,
+    MarkWorked,
+    MarkDidNotWork,
     // Theme
     CycleTheme,
     // Conflict view
@@ -183,6 +252,7 @@ impl App {
             file_entries,
             selected_index: 0,
             header_selected: no_files,
+            opened_file: None,
             active_panel: Panel::FileList,
             diff_state: None,
             branch_name,
@@ -203,7 +273,12 @@ impl App {
             term_height: 24,
             large_file_skipped: None,
             large_file_approved: None,
+            store: Store::open_default(),
+            comments: Vec::new(),
+            draft: None,
+            clipboard: copy_to_clipboard,
         };
+        app.load_comments();
         // Load diff for the initially selected file
         if !app.file_entries.is_empty() {
             let _ = app.load_selected_diff();
@@ -287,6 +362,18 @@ impl App {
                 });
             }
         }
+        for (key, label, message) in [
+            ('c', "review comments", OpenCommentList),
+            ('p', "copy review prompt", CopyReviewPrompt),
+            ('h', "prompt history", OpenPromptHistory),
+            ('f', "open any file", OpenFilePicker),
+        ] {
+            entries.push(WhichKeyEntry {
+                key,
+                label,
+                message,
+            });
+        }
         entries.push(WhichKeyEntry {
             key: 'T',
             label: "next theme",
@@ -311,6 +398,8 @@ impl App {
             // ── Navigation ───────────────────────────────────────────────
             Message::MoveUp => self.handle_move_up()?,
             Message::MoveDown => self.handle_move_down()?,
+            Message::PageUp => self.handle_page(false),
+            Message::PageDown => self.handle_page(true),
             Message::ScrollLeft => self.handle_scroll_left(),
             Message::ScrollRight => self.handle_scroll_right(),
             Message::PrevHunk => self.handle_prev_hunk(),
@@ -336,6 +425,7 @@ impl App {
             Message::ClearFilter => self.file_filter = None,
 
             // ── Read-only browsers ───────────────────────────────────────
+            Message::OpenFilePicker => self.handle_open_file_picker(),
             Message::OpenBranchList => self.handle_open_branch_list(),
             Message::OpenStashList => self.handle_open_stash_list(),
             Message::OpenWorktreeList => self.handle_open_worktree_list(),
@@ -349,6 +439,23 @@ impl App {
             }
             Message::PrevHunkCommitDetail => self.handle_prev_hunk_commit_detail(),
             Message::NextHunkCommitDetail => self.handle_next_hunk_commit_detail(),
+
+            // ── Review ───────────────────────────────────────────────────
+            Message::StartSelect => self.handle_start_select(),
+            Message::SelectUp => self.move_selection(-1, false),
+            Message::SelectDown => self.move_selection(1, false),
+            Message::ExtendUp => self.move_selection(-1, true),
+            Message::ExtendDown => self.move_selection(1, true),
+            Message::CancelSelect => self.cancel_selection(),
+            Message::WriteComment => self.handle_write_comment(),
+            Message::OpenCommentList => self.handle_open_comment_list(),
+            Message::GoToComment => self.handle_go_to_comment()?,
+            Message::EditComment => self.handle_edit_comment(),
+            Message::DeleteComment => self.handle_delete_comment(),
+            Message::CopyReviewPrompt => self.handle_copy_review_prompt(),
+            Message::OpenPromptHistory => self.handle_open_prompt_history(),
+            Message::MarkWorked => self.handle_mark_prompt(prompt_history::WORKED),
+            Message::MarkDidNotWork => self.handle_mark_prompt(prompt_history::DID_NOT_WORK),
         }
         Ok(())
     }
@@ -410,6 +517,10 @@ impl App {
 
     fn handle_prev_hunk(&mut self) {
         if let Some(ds) = &mut self.diff_state {
+            if ds.hunks.len() < 2 {
+                // Nowhere to jump, as in a new file: scroll instead
+                ds.scroll = ds.scroll.saturating_sub(1);
+            }
             if !ds.hunks.is_empty() && ds.current_hunk > 0 {
                 ds.current_hunk -= 1;
                 let start = ds.hunks[ds.current_hunk].display_start;
@@ -421,6 +532,9 @@ impl App {
 
     fn handle_next_hunk(&mut self) {
         if let Some(ds) = &mut self.diff_state {
+            if ds.hunks.len() < 2 && ds.scroll + ds.viewport_height < ds.left_lines.len() {
+                ds.scroll += 1;
+            }
             if !ds.hunks.is_empty() && ds.current_hunk < ds.hunks.len() - 1 {
                 ds.current_hunk += 1;
                 let start = ds.hunks[ds.current_hunk].display_start;
@@ -444,7 +558,10 @@ impl App {
 
     fn handle_switch_panel(&mut self) {
         // Don't switch to diff view when header is selected (no diff loaded)
-        if self.header_selected && self.active_panel == Panel::FileList {
+        if self.header_selected
+            && self.opened_file.is_none()
+            && self.active_panel == Panel::FileList
+        {
             return;
         }
         self.active_panel = match self.active_panel {
@@ -500,7 +617,7 @@ impl App {
 
     fn handle_yank(&mut self) {
         if let Some(text) = self.get_yank_text() {
-            match copy_to_clipboard(&text) {
+            match (self.clipboard)(&text) {
                 Ok(()) => {
                     let preview: String = text.chars().take(40).collect();
                     self.status_message = Some(format!("Yanked: {preview}"));
@@ -508,6 +625,357 @@ impl App {
                 Err(e) => {
                     self.status_message = Some(format!("Clipboard error: {e}"));
                 }
+            }
+        }
+    }
+
+    // ── Review handlers ──────────────────────────────────────────────────────
+
+    /// The keymap for the focused panel, when no overlay is open.
+    pub fn panel_context(&self) -> InputContext {
+        match self.active_panel {
+            Panel::FileList => InputContext::FileList,
+            Panel::DiffView if self.conflict_state.is_some() => InputContext::ConflictNav,
+            Panel::DiffView if self.is_selecting() => InputContext::Select,
+            Panel::DiffView => InputContext::DiffView,
+        }
+    }
+
+    /// While lines are being selected, auto-refresh is paused so the code
+    /// doesn't change under the reviewer.
+    pub fn is_selecting(&self) -> bool {
+        self.diff_state
+            .as_ref()
+            .is_some_and(|ds| ds.selection.is_some())
+    }
+
+    /// What is selected, such as "src/main.rs:12-14 (4 lines)".
+    pub fn selection_label(&self) -> String {
+        self.diff_state
+            .as_ref()
+            .and_then(|ds| Comment::on_rows(ds, ds.selection?.rows()))
+            .map(|c| c.label())
+            .unwrap_or_default()
+    }
+
+    fn handle_start_select(&mut self) {
+        // An old message would crowd out the selection keys in the footer
+        self.status_message = None;
+        let Some(ds) = self
+            .diff_state
+            .as_mut()
+            .filter(|d| !d.left_lines.is_empty())
+        else {
+            return;
+        };
+        // Start at the current hunk, or at the top line if it's off screen
+        let visible = ds.scroll..ds.scroll + ds.viewport_height;
+        let row = ds
+            .hunks
+            .get(ds.current_hunk)
+            .map(|h| h.display_start)
+            .filter(|row| visible.contains(row))
+            .unwrap_or(ds.scroll)
+            .min(ds.left_lines.len() - 1);
+        ds.selection = Some(Selection {
+            anchor: row,
+            cursor: row,
+        });
+    }
+
+    fn cancel_selection(&mut self) {
+        if let Some(ds) = &mut self.diff_state {
+            ds.selection = None;
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize, extend: bool) {
+        let Some(ds) = &mut self.diff_state else {
+            return;
+        };
+        let Some(selection) = &mut ds.selection else {
+            return;
+        };
+        let last = ds.left_lines.len() - 1;
+        let row = selection.cursor.saturating_add_signed(delta).min(last);
+        selection.cursor = row;
+        if !extend {
+            selection.anchor = row;
+        }
+        self.status_message = None;
+        // Keep the cursor on screen, and the hunk counter in step with it
+        let last_visible_top = (row + 1).saturating_sub(ds.viewport_height);
+        ds.scroll = ds.scroll.clamp(last_visible_top, row);
+        let in_hunk = |h: &Hunk| (h.display_start..h.display_end).contains(&row);
+        if let Some(i) = ds.hunks.iter().position(in_hunk) {
+            ds.current_hunk = i;
+        }
+    }
+
+    fn handle_page(&mut self, down: bool) {
+        let Some(ds) = &mut self.diff_state else {
+            return;
+        };
+        let page = ds.viewport_height.saturating_sub(1).max(1);
+        if ds.selection.is_some() {
+            let page = page as isize;
+            self.move_selection(if down { page } else { -page }, false);
+        } else {
+            ds.scroll = if down {
+                // Don't page past the end of the file
+                let last_page = ds.left_lines.len().saturating_sub(ds.viewport_height);
+                (ds.scroll + page).min(last_page.max(ds.scroll))
+            } else {
+                ds.scroll.saturating_sub(page)
+            };
+            Self::update_current_hunk_from_scroll(ds);
+        }
+    }
+
+    fn handle_write_comment(&mut self) {
+        let comment = self
+            .diff_state
+            .as_ref()
+            .and_then(|ds| Comment::on_rows(ds, ds.selection?.rows()));
+        self.draft = comment.map(CommentDraft::new);
+    }
+
+    /// Whether typing goes to a text field instead of the keymap.
+    pub fn is_typing(&self) -> bool {
+        self.draft.is_some() || matches!(self.overlay, Overlay::FilePicker(_))
+    }
+
+    /// Handle terminal input for the comment box or the file picker.
+    pub fn handle_text_event(&mut self, event: &crossterm::event::Event) -> Result<()> {
+        if self.draft.is_some() {
+            self.handle_draft_event(event);
+        } else if let Overlay::FilePicker(state) = &mut self.overlay {
+            match state.handle_event(event) {
+                PickerAction::Continue => {}
+                PickerAction::Cancel => self.overlay = Overlay::None,
+                PickerAction::Open(path) => {
+                    self.overlay = Overlay::None;
+                    self.open_file(path)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_open_file_picker(&mut self) {
+        match self.repo.tracked_files() {
+            Ok(mut files) => {
+                // Untracked files are only in the list of changes
+                files.extend(self.file_entries.iter().map(|e| e.path.clone()));
+                files.sort();
+                files.dedup();
+                self.overlay = Overlay::FilePicker(FilePickerState::new(files));
+            }
+            Err(e) => self.status_message = Some(format!("Cannot list files: {e}")),
+        }
+    }
+
+    /// Show a file, whether or not it has changes.
+    fn open_file(&mut self, path: String) -> Result<()> {
+        self.status_message = None;
+        match self.file_entries.iter().position(|e| e.path == path) {
+            Some(index) => {
+                self.opened_file = None;
+                self.selected_index = index;
+                self.header_selected = false;
+            }
+            None => {
+                self.opened_file = Some(path);
+                self.header_selected = true;
+            }
+        }
+        self.load_selected_diff()?;
+        // The large-file notice is answered from the file list
+        self.active_panel = if self.large_file_skipped.is_some() {
+            Panel::FileList
+        } else {
+            Panel::DiffView
+        };
+        Ok(())
+    }
+
+    fn handle_draft_event(&mut self, event: &crossterm::event::Event) {
+        let Some(draft) = &mut self.draft else {
+            return;
+        };
+        match draft.handle_event(event) {
+            DraftAction::Continue => {}
+            DraftAction::Cancel => self.draft = None,
+            DraftAction::Save => self.save_draft(),
+        }
+    }
+
+    fn save_draft(&mut self) {
+        let Some(draft) = self.draft.take() else {
+            return;
+        };
+        let mut comment = draft.comment.clone();
+        comment.text = draft.input.to_string().trim().to_string();
+        let replaces = draft.replaces.clone();
+        let saved = self.change_comments(|comments| {
+            match comments
+                .iter_mut()
+                .find(|c| Some(&**c) == replaces.as_ref())
+            {
+                Some(old) => *old = comment,
+                None => comments.push(comment),
+            }
+        });
+        match saved {
+            Ok(()) => {
+                self.cancel_selection();
+                self.status_message = Some(format!(
+                    "Comment saved, {} to send (Space, p: copy prompt)",
+                    self.comments.len()
+                ));
+            }
+            // Keep the box open, so the text isn't lost
+            Err(e) => {
+                self.draft = Some(draft);
+                self.status_message = Some(format!("Comment not saved: {e}"));
+            }
+        }
+    }
+
+    fn load_comments(&mut self) {
+        self.comments = match self.store.pending(self.repo.workdir()) {
+            Ok(comments) => comments,
+            Err(e) => {
+                self.status_message = Some(format!("Cannot load review comments: {e}"));
+                Vec::new()
+            }
+        };
+    }
+
+    /// Change the unsent comments. Works on what is on disk, since the same
+    /// worktree may be open in another stage-rs.
+    fn change_comments(&mut self, change: impl FnOnce(&mut Vec<Comment>)) -> Result<()> {
+        let mut comments = self.store.pending(self.repo.workdir())?;
+        change(&mut comments);
+        self.store.save_pending(self.repo.workdir(), &comments)?;
+        self.comments = comments;
+        Ok(())
+    }
+
+    fn handle_open_comment_list(&mut self) {
+        if self.comments.is_empty() {
+            self.status_message = Some(NO_COMMENTS.into());
+        } else {
+            self.overlay = Overlay::CommentList { selected: 0 };
+        }
+    }
+
+    fn selected_comment(&self) -> Option<&Comment> {
+        match self.overlay {
+            Overlay::CommentList { selected } => self.comments.get(selected),
+            _ => None,
+        }
+    }
+
+    /// Open the file a comment is on, scrolled to the commented lines.
+    fn handle_go_to_comment(&mut self) -> Result<()> {
+        let Some(comment) = self.selected_comment().cloned() else {
+            return Ok(());
+        };
+        self.overlay = Overlay::None;
+        self.open_file(comment.path.clone())?;
+        if let Some(ds) = &mut self.diff_state {
+            let row = ds
+                .left_lines
+                .iter()
+                .zip(&ds.right_lines)
+                .position(|(l, r)| comment.covers(&comment.path, l, r));
+            match row {
+                Some(row) => {
+                    ds.scroll = row.saturating_sub(ds.viewport_height / 3);
+                    Self::update_current_hunk_from_scroll(ds);
+                }
+                None => {
+                    self.status_message = Some("The commented lines have changed".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_edit_comment(&mut self) {
+        if let Some(comment) = self.selected_comment().cloned() {
+            self.overlay = Overlay::None;
+            self.draft = Some(CommentDraft::edit(comment));
+        }
+    }
+
+    fn handle_delete_comment(&mut self) {
+        let Some(comment) = self.selected_comment().cloned() else {
+            return;
+        };
+        if let Err(e) = self.change_comments(|comments| comments.retain(|c| *c != comment)) {
+            self.status_message = Some(format!("Comment not deleted: {e}"));
+            return;
+        }
+        if self.comments.is_empty() {
+            self.overlay = Overlay::None;
+        } else if let Overlay::CommentList { selected } = &mut self.overlay {
+            *selected = (*selected).min(self.comments.len() - 1);
+        }
+    }
+
+    /// Put all comments on the clipboard as one prompt, and move them from the
+    /// unsent list to the history.
+    fn handle_copy_review_prompt(&mut self) {
+        if self.comments.is_empty() {
+            self.status_message = Some(NO_COMMENTS.into());
+            return;
+        }
+        let sent = self.comments.clone();
+        let worktree = self.repo.workdir().to_string_lossy().into_owned();
+        let worktree = worktree.trim_end_matches('/');
+        let prompt = review::build_prompt(&sent, worktree, &self.branch_name);
+        let head = self.repo.head_oid().map(|oid| oid.to_string());
+        let meta = [
+            ("worktree", worktree),
+            ("branch", self.branch_name.as_str()),
+            ("head", head.as_deref().unwrap_or_default()),
+            ("comments", &sent.len().to_string()),
+        ];
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let saved = match self.store.save_prompt(&prompt, &meta, now) {
+            Ok(saved) => saved,
+            Err(e) => {
+                self.status_message = Some(format!("Prompt not saved: {e}"));
+                return;
+            }
+        };
+        let copied = (self.clipboard)(&prompt);
+        self.overlay = Overlay::None;
+        self.status_message = Some(match copied {
+            Ok(()) => format!("Copied a prompt with {}", review::count_label(sent.len())),
+            Err(e) => format!("{e}. The prompt is in {}", saved.file.display()),
+        });
+        if let Err(e) = self.change_comments(|comments| comments.retain(|c| !sent.contains(c))) {
+            self.status_message = Some(format!("Sent comments not cleared: {e}"));
+        }
+    }
+
+    fn handle_open_prompt_history(&mut self) {
+        match PromptHistoryState::open(&self.store) {
+            Ok(Some(state)) => self.overlay = Overlay::PromptHistory(state),
+            Ok(None) => self.status_message = Some("No prompts sent yet".into()),
+            Err(e) => self.status_message = Some(format!("Cannot load prompts: {e}")),
+        }
+    }
+
+    fn handle_mark_prompt(&mut self, result: &str) {
+        if let Overlay::PromptHistory(state) = &mut self.overlay {
+            if let Err(e) = state.toggle_result(&self.store, result) {
+                self.status_message = Some(format!("Result not saved: {e}"));
             }
         }
     }
@@ -568,6 +1036,8 @@ impl App {
                 self.blame_source = None;
                 self.large_file_skipped = None;
                 self.file_filter = None;
+                self.opened_file = None;
+                self.load_comments();
                 self.selected_index = 0;
                 self.header_selected = self.file_entries.is_empty();
                 self.active_panel = Panel::FileList;
@@ -765,7 +1235,9 @@ impl App {
                 state.move_up();
                 return Ok(());
             }
-            Overlay::BranchList { selected, .. } => {
+            Overlay::BranchList { selected, .. }
+            | Overlay::CommentList { selected }
+            | Overlay::PromptHistory(PromptHistoryState { selected, .. }) => {
                 if *selected > 0 {
                     *selected -= 1;
                 }
@@ -775,10 +1247,13 @@ impl App {
                 *scroll = scroll.saturating_sub(1);
                 return Ok(());
             }
+            // Gets its keys through handle_text_event
+            Overlay::FilePicker(_) => return Ok(()),
             Overlay::None => {}
         }
 
         if self.active_panel == Panel::FileList {
+            self.opened_file = None;
             if self.header_selected {
                 // Wrap to bottom
                 if !self.file_entries.is_empty() {
@@ -838,6 +1313,18 @@ impl App {
                 }
                 return Ok(());
             }
+            Overlay::CommentList { selected } => {
+                if *selected < self.comments.len().saturating_sub(1) {
+                    *selected += 1;
+                }
+                return Ok(());
+            }
+            Overlay::PromptHistory(PromptHistoryState { entries, selected }) => {
+                if *selected < entries.len().saturating_sub(1) {
+                    *selected += 1;
+                }
+                return Ok(());
+            }
             Overlay::CommitDetail {
                 left_lines, scroll, ..
             } => {
@@ -846,10 +1333,12 @@ impl App {
                 }
                 return Ok(());
             }
+            Overlay::FilePicker(_) => return Ok(()),
             Overlay::None => {}
         }
 
         if self.active_panel == Panel::FileList {
+            self.opened_file = None;
             if self.header_selected {
                 if !self.file_entries.is_empty() {
                     self.header_selected = false;
@@ -922,13 +1411,7 @@ impl App {
             .enumerate()
             .filter(|(_, e)| match &self.file_filter {
                 None => true,
-                Some(f) if f.is_empty() => true,
-                Some(f) => {
-                    let lower = e.path.to_lowercase();
-                    f.to_lowercase()
-                        .split_whitespace()
-                        .all(|w| lower.contains(w))
-                }
+                Some(f) => matches_filter(&e.path, f),
             })
             .collect()
     }
@@ -938,6 +1421,7 @@ impl App {
         if let Some((idx, _)) = self.filtered_entries().first() {
             self.selected_index = *idx;
             self.header_selected = false;
+            self.opened_file = None;
             self.load_selected_diff()?;
         }
         Ok(())
@@ -950,6 +1434,9 @@ impl App {
         } = &self.overlay
         {
             return entries.get(*selected).map(|e| e.hash.clone());
+        }
+        if let Overlay::PromptHistory(state) = &self.overlay {
+            return state.selected_entry().map(|e| e.prompt.clone());
         }
         // In the diff view, yank the new side of the current hunk
         if self.active_panel == Panel::DiffView {
@@ -1047,14 +1534,19 @@ impl App {
 
     fn load_selected_diff(&mut self) -> Result<()> {
         self.large_file_skipped = None;
-        let Some(entry) = self.selected_file_entry() else {
+        let (path, status) = if let Some(path) = &self.opened_file {
+            (
+                path.clone(),
+                FileStatus::Unstaged(git::ChangeKind::Modified),
+            )
+        } else if let Some(entry) = self.selected_file_entry() {
+            (entry.path.clone(), entry.status.clone())
+        } else {
             // Nothing selected (e.g. every change was committed) — drop stale views
             self.diff_state = None;
             self.conflict_state = None;
             return Ok(());
         };
-        let path = entry.path.clone();
-        let status = entry.status.clone();
 
         // Conflict files open in the conflict view while markers remain
         if status == FileStatus::Conflict && self.load_conflict(&path) {
@@ -1123,6 +1615,7 @@ impl App {
                     is_staged: staged,
                     h_scroll: prev_h_scroll,
                     content_hash,
+                    selection: None,
                 });
             }
             Err(_) => {
@@ -1298,6 +1791,7 @@ mod tests {
             is_staged: false,
             h_scroll: 0,
             content_hash: 0,
+            selection: None,
         }
     }
 
@@ -1717,5 +2211,281 @@ mod tests {
             }
             _ => panic!("expected branch list overlay"),
         }
+    }
+
+    // ── Review ──
+
+    fn no_clipboard(_: &str) -> Result<()> {
+        Err(color_eyre::eyre::eyre!("No clipboard tool found"))
+    }
+
+    /// An app viewing `path`, with its reviews kept in `data`.
+    fn review_app(path: &str, data: &tempfile::TempDir) -> App {
+        let mut app = App::new(path).unwrap();
+        app.store = Store::at(data.path().to_path_buf());
+        app.clipboard = |_| Ok(());
+        app.load_comments();
+        app
+    }
+
+    fn write_comment(app: &mut App, text: &str) {
+        app.update(Message::WriteComment).unwrap();
+        type_and_save(app, text);
+    }
+
+    fn type_and_save(app: &mut App, text: &str) {
+        use crossterm::event::{Event, KeyCode, KeyModifiers};
+        app.handle_draft_event(&Event::Paste(text.into()));
+        let enter = crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.handle_draft_event(&Event::Key(enter));
+    }
+
+    fn update_all(app: &mut App, messages: &[Message]) {
+        for msg in messages {
+            app.update(*msg).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_review_from_selection_to_prompt_history() {
+        let tr = TestRepo::with_initial_commit();
+        tr.add_and_commit("a.rs", "one\ntwo\nthree\nfour\n", "add a");
+        tr.write_file("a.rs", "one\nTWO\n\tnew\nthree\n");
+        let data = tempfile::TempDir::new().unwrap();
+        let mut app = review_app(&tr.path_str(), &data);
+
+        // Rows: one, -two, +TWO, +new, three, -four
+        use Message::*;
+        update_all(
+            &mut app,
+            &[SwitchPanel, StartSelect, ExtendDown, ExtendDown],
+        );
+        write_comment(&mut app, "Why uppercase?");
+        assert!(!app.is_selecting());
+        assert_eq!(app.comments[0].location(), "a.rs:2-3");
+        assert_eq!(app.comments[0].excerpt, ["-two", "+TWO", "+\tnew"]);
+
+        update_all(&mut app, &[NextHunk, StartSelect]);
+        write_comment(&mut app, "Keep this.");
+        assert_eq!(app.comments[1].location(), "a.rs (removed, old line 4)");
+
+        // Unsent comments survive a restart
+        let mut app = review_app(&tr.path_str(), &data);
+        assert_eq!(app.comments.len(), 2);
+
+        app.update(CopyReviewPrompt).unwrap();
+        assert!(app.comments.is_empty());
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Copied a prompt with 2 comments")
+        );
+
+        update_all(&mut app, &[OpenPromptHistory, MarkWorked]);
+        let saved = &app.store.prompts().unwrap()[0];
+        assert!(saved.prompt.contains("Why uppercase?") && saved.prompt.contains("Keep this."));
+        assert_eq!(saved.get("comments"), "2");
+        assert_eq!(saved.get("result"), "worked");
+        assert_eq!(app.get_yank_text().unwrap(), saved.prompt);
+
+        update_all(&mut app, &[MarkWorked]);
+        assert_eq!(app.store.prompts().unwrap()[0].get("result"), "");
+    }
+
+    #[test]
+    fn test_selection_stays_in_bounds_and_on_screen() {
+        let tr = TestRepo::with_initial_commit();
+        let lines: String = (1..=50).map(|i| format!("{i}\n")).collect();
+        tr.write_file("long.txt", &lines);
+        let mut app = App::new(&tr.path_str()).unwrap();
+        app.diff_state.as_mut().unwrap().viewport_height = 10;
+        use Message::*;
+        update_all(&mut app, &[SwitchPanel, StartSelect, SelectUp]);
+
+        let state = |app: &App| {
+            let ds = app.diff_state.as_ref().unwrap();
+            (ds.selection.unwrap().rows(), ds.scroll)
+        };
+        assert_eq!(state(&app), (0..1, 0));
+        update_all(&mut app, &[SelectDown; 12]);
+        assert_eq!(state(&app), (12..13, 3));
+        update_all(&mut app, &[ExtendUp; 11]);
+        assert_eq!(state(&app), (1..13, 1));
+        update_all(&mut app, &[SelectDown; 60]);
+        assert_eq!(state(&app), (49..50, 40));
+        app.update(PageUp).unwrap();
+        assert_eq!(state(&app), (40..41, 40));
+    }
+
+    #[test]
+    fn test_comment_list_edits_deletes_and_finds_lines() {
+        let tr = TestRepo::with_initial_commit();
+        let lines: String = (1..=50).map(|i| format!("{i}\n")).collect();
+        tr.write_file("long.txt", &lines);
+        tr.write_file("other.txt", "other\n");
+        let data = tempfile::TempDir::new().unwrap();
+        let mut app = review_app(&tr.path_str(), &data);
+        use Message::*;
+        select_path(&mut app, "long.txt");
+        update_all(&mut app, &[SwitchPanel, StartSelect]);
+        update_all(&mut app, &[SelectDown; 39]);
+        write_comment(&mut app, "typo");
+        select_path(&mut app, "other.txt");
+        update_all(&mut app, &[StartSelect]);
+        write_comment(&mut app, "second");
+
+        update_all(&mut app, &[OpenCommentList, EditComment]);
+        type_and_save(&mut app, " fixed");
+        let texts: Vec<_> = app.comments.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["typo fixed", "second"]);
+
+        update_all(&mut app, &[OpenCommentList, GoToComment]);
+        let ds = app.diff_state.as_ref().unwrap();
+        assert_eq!(ds.file_path, "long.txt");
+        assert!((ds.scroll..ds.scroll + ds.viewport_height).contains(&39));
+
+        // The agent rewrites the file: the comment stays, but can't be located
+        tr.write_file("long.txt", "rewritten\n");
+        update_all(&mut app, &[AutoRefresh, OpenCommentList, GoToComment]);
+        let msg = app.status_message.as_deref().unwrap();
+        assert!(msg.contains("have changed"), "{msg}");
+
+        update_all(&mut app, &[OpenCommentList, MoveDown, DeleteComment]);
+        assert_eq!(app.selected_comment().unwrap().text, "typo fixed");
+        app.update(DeleteComment).unwrap();
+        assert!(!app.overlay.is_active());
+        assert!(app.store.pending(app.repo.workdir()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_comment_in_the_middle_of_a_new_file() {
+        let tr = TestRepo::with_initial_commit();
+        let lines: String = (1..=50).map(|i| format!("line {i}\n")).collect();
+        tr.write_file("new.rs", &lines);
+        let data = tempfile::TempDir::new().unwrap();
+        let mut app = review_app(&tr.path_str(), &data);
+        app.diff_state.as_mut().unwrap().viewport_height = 10;
+        use Message::*;
+
+        // The whole file is one hunk, so the arrows scroll
+        update_all(
+            &mut app,
+            &[SwitchPanel, PageDown, NextHunk, NextHunk, PrevHunk],
+        );
+        assert_eq!(app.diff_state.as_ref().unwrap().scroll, 10);
+        // Selecting starts on screen, not back at the start of the hunk
+        update_all(&mut app, &[StartSelect, SelectDown, ExtendDown]);
+        write_comment(&mut app, "Does this exist already?");
+        assert_eq!(app.comments[0].location(), "new.rs:12-13");
+        assert_eq!(app.comments[0].excerpt, ["+line 12", "+line 13"]);
+
+        update_all(&mut app, &[PageDown; 9]);
+        assert_eq!(
+            app.diff_state.as_ref().unwrap().scroll,
+            40,
+            "stops at the end"
+        );
+    }
+
+    #[test]
+    fn test_comment_on_unchanged_code() {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        let tr = TestRepo::with_initial_commit();
+        tr.add_and_commit("changed.rs", "let a = 1;\nold\n", "add");
+        tr.add_and_commit("lib/untouched.rs", "one\n\ttwo\nthree\n", "add");
+        tr.write_file("changed.rs", "let a = 1;\nnew\n");
+        let data = tempfile::TempDir::new().unwrap();
+        let mut app = review_app(&tr.path_str(), &data);
+        use Message::*;
+
+        // An unchanged line in a changed file
+        update_all(&mut app, &[SwitchPanel, StartSelect, SelectUp]);
+        write_comment(&mut app, "Can we reuse a?");
+        assert_eq!(app.comments[0].location(), "changed.rs:1");
+
+        // A file without changes
+        let pick = |app: &mut App, query: &str| {
+            app.update(OpenFilePicker).unwrap();
+            assert!(app.is_typing());
+            for ch in query.chars() {
+                let key = KeyEvent::from(KeyCode::Char(ch));
+                app.handle_text_event(&Event::Key(key)).unwrap();
+            }
+            let enter = KeyEvent::from(KeyCode::Enter);
+            app.handle_text_event(&Event::Key(enter)).unwrap();
+        };
+        pick(&mut app, "untouched");
+        assert_eq!(right_side_text(&app), ["one", "    two", "three"]);
+        update_all(&mut app, &[StartSelect, SelectDown]);
+        write_comment(&mut app, "And this?");
+        assert_eq!(app.comments[1].location(), "lib/untouched.rs:2");
+        assert_eq!(app.comments[1].excerpt, [" \ttwo"]);
+
+        // It stays open, and turns into a diff when the agent changes it
+        app.update(AutoRefresh).unwrap();
+        assert!(app.diff_state.as_ref().unwrap().hunks.is_empty());
+        tr.write_file("lib/untouched.rs", "one\n\ttwo\nTHREE\n");
+        app.update(AutoRefresh).unwrap();
+        assert_eq!(app.diff_state.as_ref().unwrap().hunks.len(), 1);
+
+        // Moving in the file list goes back to the list
+        update_all(&mut app, &[SwitchPanel, MoveDown]);
+        assert_eq!(app.diff_state.as_ref().unwrap().file_path, "changed.rs");
+
+        // Files from the list of changes are selected there
+        pick(&mut app, "changed.rs");
+        assert_eq!(app.selected_file_entry().unwrap().path, "changed.rs");
+
+        // Comments on files without changes can be opened too
+        tr.write_file("lib/untouched.rs", "one\n\ttwo\nthree\n");
+        update_all(&mut app, &[Refresh, OpenCommentList, MoveDown, GoToComment]);
+        assert_eq!(
+            app.diff_state.as_ref().unwrap().file_path,
+            "lib/untouched.rs"
+        );
+    }
+
+    #[test]
+    fn test_comments_belong_to_their_worktree() {
+        let tr = TestRepo::with_initial_commit();
+        tr.write_file("main.txt", "main\n");
+        let (_dir, _wt_path) = tr.add_worktree("feature-wt");
+        let data = tempfile::TempDir::new().unwrap();
+        let mut app = review_app(&tr.path_str(), &data);
+        use Message::*;
+        update_all(&mut app, &[SwitchPanel, StartSelect]);
+        write_comment(&mut app, "about main");
+
+        update_all(&mut app, &[OpenWorktreeList, MoveDown, SwitchWorktree]);
+        assert!(app.comments.is_empty());
+        update_all(&mut app, &[OpenWorktreeList, MoveUp, SwitchWorktree]);
+        assert_eq!(app.comments.len(), 1);
+    }
+
+    #[test]
+    fn test_review_text_is_never_lost_on_failure() {
+        let tr = TestRepo::with_initial_commit();
+        tr.write_file("a.txt", "a\n");
+        let data = tempfile::TempDir::new().unwrap();
+        let mut app = review_app(&tr.path_str(), &data);
+        use Message::*;
+
+        // Comments can't be stored: the text box stays open
+        let blocked = data.path().join("file");
+        std::fs::write(&blocked, "").unwrap();
+        app.store = Store::at(blocked);
+        update_all(&mut app, &[SwitchPanel, StartSelect]);
+        write_comment(&mut app, "precious");
+        assert_eq!(app.draft.as_ref().unwrap().input.to_string(), "precious");
+        let msg = app.status_message.as_deref().unwrap();
+        assert!(msg.starts_with("Comment not saved"), "{msg}");
+
+        // No clipboard: say where the prompt is
+        app.store = Store::at(data.path().to_path_buf());
+        app.clipboard = no_clipboard;
+        app.save_draft();
+        app.update(CopyReviewPrompt).unwrap();
+        let file = app.store.prompts().unwrap()[0].file.display().to_string();
+        let msg = app.status_message.as_deref().unwrap();
+        assert!(msg.ends_with(&file), "{msg}");
     }
 }

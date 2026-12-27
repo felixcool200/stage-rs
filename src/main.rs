@@ -5,12 +5,15 @@ mod event;
 mod git;
 mod keymap;
 mod overlays;
+mod review;
 mod syntax;
+mod text_input;
 mod theme;
 mod ui;
 
 use app::{App, Overlay};
 use color_eyre::Result;
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use std::time::Duration;
 
 fn main() -> Result<()> {
@@ -61,7 +64,12 @@ fn main() -> Result<()> {
     };
 
     let mut terminal = ratatui::init();
-    let result = run(&mut terminal, &mut app);
+    // Pasting into a comment must not count as typing: a line break would save it
+    // and the rest would run as commands
+    let result = crossterm::execute!(std::io::stdout(), EnableBracketedPaste)
+        .map_err(Into::into)
+        .and_then(|()| run(&mut terminal, &mut app));
+    let _ = crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     result
 }
@@ -85,7 +93,11 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
         }
         terminal.draw(|frame| ui::render(app, frame))?;
 
-        if app.file_filter.is_some() {
+        if app.is_typing() {
+            if crossterm::event::poll(Duration::from_millis(250))? {
+                app.handle_text_event(&crossterm::event::read()?)?;
+            }
+        } else if app.file_filter.is_some() {
             if let Some(msg) = poll_with_filter(app)? {
                 app.update(msg)?;
             }

@@ -1,5 +1,5 @@
 use crate::app::{App, Panel};
-use crate::keymap::{self, InputContext};
+use crate::keymap;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -31,6 +31,11 @@ pub fn render_header(app: &App, frame: &mut Frame, area: Rect) {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
 
+    let review = match app.comments.len() {
+        0 => String::new(),
+        n => format!(" ●{n} to send "),
+    };
+
     let line = Line::from(vec![
         Span::styled(
             format!(" {worktree} "),
@@ -50,6 +55,7 @@ pub fn render_header(app: &App, frame: &mut Frame, area: Rect) {
             format!(" {file_count} changes "),
             Style::default().fg(app.theme.fg).bg(app.theme.fg_dim),
         ),
+        Span::styled(review, Style::default().fg(app.theme.yellow)),
         Span::styled(
             "  Space: commands  q: quit ",
             Style::default().fg(app.theme.fg_dim),
@@ -63,20 +69,26 @@ pub fn render_header(app: &App, frame: &mut Frame, area: Rect) {
 }
 
 pub fn render_footer(app: &App, frame: &mut Frame, area: Rect) {
-    let mode_label = match app.active_panel {
-        Panel::FileList => "FILES",
-        Panel::DiffView => "DIFF",
+    let (mode_label, mode_color) = match app.active_panel {
+        Panel::FileList => ("FILES", app.theme.blue),
+        Panel::DiffView if app.is_selecting() => ("SELECT", app.theme.yellow),
+        Panel::DiffView => ("DIFF", app.theme.blue),
     };
 
     let mut spans = vec![Span::styled(
         format!(" {mode_label} "),
         Style::default()
             .fg(app.theme.black)
-            .bg(app.theme.blue)
+            .bg(mode_color)
             .add_modifier(Modifier::BOLD),
     )];
 
-    if let Some(ds) = &app.diff_state {
+    if app.is_selecting() {
+        spans.push(Span::styled(
+            format!(" {} ", app.selection_label()),
+            Style::default().fg(app.theme.fg),
+        ));
+    } else if let Some(ds) = &app.diff_state {
         spans.push(Span::styled(
             format!(" {} ", ds.file_path),
             Style::default().fg(app.theme.fg),
@@ -96,13 +108,8 @@ pub fn render_footer(app: &App, frame: &mut Frame, area: Rect) {
         ));
     }
 
-    let ctx = match app.active_panel {
-        Panel::FileList => InputContext::FileList,
-        Panel::DiffView if app.conflict_state.is_some() => InputContext::ConflictNav,
-        Panel::DiffView => InputContext::DiffView,
-    };
     spans.push(Span::styled(" | ", Style::default().fg(app.theme.fg_dim)));
-    spans.extend(keymap::hint_line(ctx, &app.theme).spans);
+    spans.extend(keymap::hint_line(app.panel_context(), &app.theme).spans);
 
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(app.theme.bg)),

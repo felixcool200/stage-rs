@@ -59,6 +59,20 @@ impl FileStatus {
     }
 }
 
+/// Every file in the index, sorted by path. Submodules are left out.
+pub fn tracked_files(repo: &Repository) -> Result<Vec<String>> {
+    const SUBMODULE: u32 = 0o160000;
+    let mut index = repo.index()?;
+    index.read(false)?;
+    let mut files: Vec<String> = index
+        .iter()
+        .filter(|e| e.mode != SUBMODULE)
+        .map(|e| String::from_utf8_lossy(&e.path).into_owned())
+        .collect();
+    files.dedup(); // a conflicted file has up to three entries
+    Ok(files)
+}
+
 pub fn get_file_statuses(repo: &Repository) -> Result<Vec<FileEntry>> {
     let mut opts = StatusOptions::new();
     opts.include_untracked(true)

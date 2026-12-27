@@ -11,11 +11,10 @@ use git2::Repository;
 use std::path::Path;
 
 pub use diff::{compute_diff, DiffLine, DiffLineKind, Hunk};
+pub(crate) use log::format_timestamp;
 pub use log::{BlameLine, CommitDiffResult, LogEntry};
 pub use refs::{BranchEntry, StashEntry};
-#[cfg(test)]
-pub use status::ChangeKind;
-pub use status::{FileEntry, FileStatus};
+pub use status::{ChangeKind, FileEntry, FileStatus};
 pub use worktree::WorktreeEntry;
 
 /// Short name of the branch HEAD points at, or "(detached 1234567)".
@@ -55,6 +54,10 @@ impl GitRepo {
 
     pub fn get_file_statuses(&self) -> Result<Vec<FileEntry>> {
         status::get_file_statuses(&self.repo)
+    }
+
+    pub fn tracked_files(&self) -> Result<Vec<String>> {
+        status::tracked_files(&self.repo)
     }
 
     pub fn get_diff_content(&self, path: &str, staged: bool) -> Result<(String, String)> {

@@ -12,12 +12,16 @@ pub enum InputContext {
     FileList,
     DiffView,
     ConflictNav,
+    /// Selecting diff lines for a review comment
+    Select,
     // Overlay contexts
     GitLog,
     StashList,
     WorktreeList,
     BranchList,
     CommitDetail,
+    CommentList,
+    PromptHistory,
 }
 
 /// A key combination (code + modifiers).
@@ -154,6 +158,12 @@ static FILE_LIST: &[Binding] = &[
 
 static DIFF_VIEW: &[Binding] = &[
     Binding {
+        keys: &[KeyBind::plain(Enter)],
+        label: "select lines",
+        message: StartSelect,
+        show_in_hint: true,
+    },
+    Binding {
         keys: &[KeyBind::shift(Down)],
         label: "scroll",
         message: MoveDown,
@@ -206,6 +216,18 @@ static DIFF_VIEW: &[Binding] = &[
         label: "commands",
         message: OpenWhichKey,
         show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::plain(KeyCode::PageUp)],
+        label: "page",
+        message: Message::PageUp,
+        show_in_hint: false,
+    },
+    Binding {
+        keys: &[KeyBind::plain(KeyCode::PageDown)],
+        label: "page",
+        message: Message::PageDown,
+        show_in_hint: false,
     },
 ];
 
@@ -387,6 +409,145 @@ static COMMIT_DETAIL: &[Binding] = &[
     },
 ];
 
+static SELECT: &[Binding] = &[
+    Binding {
+        keys: &[KeyBind::plain(Enter)],
+        label: "comment",
+        message: WriteComment,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Up)],
+        label: "move",
+        message: SelectUp,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Down)],
+        label: "move",
+        message: SelectDown,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::shift(Up)],
+        label: "select more",
+        message: ExtendUp,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::shift(Down)],
+        label: "select more",
+        message: ExtendDown,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[
+            KeyBind::plain(Esc),
+            KeyBind::plain(Left),
+            KeyBind::plain(Char('q')),
+        ],
+        label: "cancel",
+        message: CancelSelect,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::plain(KeyCode::PageUp)],
+        label: "page",
+        message: Message::PageUp,
+        show_in_hint: false,
+    },
+    Binding {
+        keys: &[KeyBind::plain(KeyCode::PageDown)],
+        label: "page",
+        message: Message::PageDown,
+        show_in_hint: false,
+    },
+];
+
+static COMMENT_LIST: &[Binding] = &[
+    Binding {
+        keys: &[KeyBind::plain(Down)],
+        label: "navigate",
+        message: MoveDown,
+        show_in_hint: false,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Up)],
+        label: "navigate",
+        message: MoveUp,
+        show_in_hint: false,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Enter)],
+        label: "go to",
+        message: GoToComment,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Char('e'))],
+        label: "edit",
+        message: EditComment,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Char('d'))],
+        label: "delete",
+        message: DeleteComment,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Char('p'))],
+        label: "copy prompt",
+        message: CopyReviewPrompt,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Esc), KeyBind::plain(Char('q'))],
+        label: "close",
+        message: CloseOverlay,
+        show_in_hint: true,
+    },
+];
+
+static PROMPT_HISTORY: &[Binding] = &[
+    Binding {
+        keys: &[KeyBind::plain(Down)],
+        label: "navigate",
+        message: MoveDown,
+        show_in_hint: false,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Up)],
+        label: "navigate",
+        message: MoveUp,
+        show_in_hint: false,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Char('y'))],
+        label: "copy again",
+        message: YankToClipboard,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Char('+'))],
+        label: "worked",
+        message: MarkWorked,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Char('-'))],
+        label: "didn't work",
+        message: MarkDidNotWork,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Esc), KeyBind::plain(Char('q'))],
+        label: "close",
+        message: CloseOverlay,
+        show_in_hint: true,
+    },
+];
+
 // ── Resolve ──────────────────────────────────────────────────────────────────
 
 fn bindings_for(ctx: InputContext) -> &'static [Binding] {
@@ -399,6 +560,9 @@ fn bindings_for(ctx: InputContext) -> &'static [Binding] {
         InputContext::WorktreeList => WORKTREE_LIST,
         InputContext::BranchList => BRANCH_LIST,
         InputContext::CommitDetail => COMMIT_DETAIL,
+        InputContext::Select => SELECT,
+        InputContext::CommentList => COMMENT_LIST,
+        InputContext::PromptHistory => PROMPT_HISTORY,
     }
 }
 
@@ -482,6 +646,9 @@ mod tests {
         InputContext::WorktreeList,
         InputContext::BranchList,
         InputContext::CommitDetail,
+        InputContext::Select,
+        InputContext::CommentList,
+        InputContext::PromptHistory,
     ];
 
     // ── Global keys ──
@@ -644,8 +811,19 @@ mod tests {
     }
 
     #[test]
-    fn test_diff_enter_and_right_are_unbound() {
-        assert!(resolve(InputContext::DiffView, key(KeyCode::Enter)).is_none());
+    fn test_enter_selects_then_writes_a_comment() {
+        assert!(matches!(
+            resolve(InputContext::DiffView, key(KeyCode::Enter)),
+            Some(Message::StartSelect)
+        ));
+        assert!(matches!(
+            resolve(InputContext::Select, key(KeyCode::Enter)),
+            Some(Message::WriteComment)
+        ));
+    }
+
+    #[test]
+    fn test_diff_right_is_unbound() {
         assert!(resolve(InputContext::DiffView, key(KeyCode::Right)).is_none());
     }
 
@@ -685,6 +863,8 @@ mod tests {
             InputContext::WorktreeList,
             InputContext::BranchList,
             InputContext::CommitDetail,
+            InputContext::CommentList,
+            InputContext::PromptHistory,
         ] {
             for code in [KeyCode::Esc, KeyCode::Char('q')] {
                 assert!(

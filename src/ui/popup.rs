@@ -19,8 +19,7 @@ pub fn render(app: &App, frame: &mut Frame) {
     if let Some(draft) = &app.draft {
         // Screen row of the selection: below the header and the panel border
         let row = app.diff_state.as_ref().map_or(0, |ds| {
-            let last = ds.selection.map_or(0, |s| s.rows().end);
-            last.saturating_sub(ds.scroll) + 1
+            ds.selection.rows().end.saturating_sub(ds.scroll) + 1
         });
         crate::overlays::comment_draft::render(draft, row as u16, theme, frame);
         return;

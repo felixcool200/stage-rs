@@ -86,7 +86,7 @@ impl Comment {
     /// Removed lines count too, so there can be more lines than the numbers span.
     pub fn label(&self) -> String {
         match self.excerpt.len() {
-            1 => format!("{} (1 line)", self.short_location()),
+            1 => self.short_location(),
             n => format!("{} ({n} lines)", self.short_location()),
         }
     }

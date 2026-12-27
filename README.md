@@ -14,7 +14,7 @@ stage-rs is made for watching an AI agent work: the agent stages, commits, and r
 - **Side-by-side diff view** with syntax highlighting, for staged, unstaged, and untracked files
 - **Auto-refresh** every 2 seconds — the selection follows the file you're looking at as it moves between sections
 - **Review commits** — open one from the git log to read and comment on it like any other change
-- **Go to definition** (`d`) in Rust, Python, and C/C++, also into libraries. Comment on what you find there, and go back with `Space` `o`
+- **Go to definition** (`d`) in Rust, Python, and C/C++, also into libraries. Comment on what you find there, and go back with `Esc`
 - **Git blame** annotations inline with diffs
 - **Find any file** with `/`, changed or not, with the same fuzzy search as Helix
 - **Context-sensitive commands** via Space (which-key style popup)
@@ -34,46 +34,48 @@ stage-rs /path/to/repo
 
 With several agents in separate worktrees, open one stage-rs in each. Comments are kept per worktree.
 
-### Navigation
+### Keys
+
+A key by itself acts on the code you are looking at. `Space` opens a menu for what concerns the whole review, or is needed less often.
+
+In the file list, `↑`/`↓` chooses a file and `Enter`, `→`, or `n` goes to its first change. There, a cursor marks the line you are on:
 
 | Key | Action |
 |-----|--------|
-| `↑`/`↓` | Navigate files / jump between hunks (or scroll, if there is only one) |
-| `Shift+↑`/`↓`/`←`/`→` | Scroll the diff |
-| `PageUp`/`PageDown` | Scroll a page, or move the selection a page |
-| `→`/`Enter` | File list → diff |
-| `←`/`q`/`Esc` | Diff → file list; `q`/`Esc` also close lists and cancel a selection |
-| `Space` | Open commands menu |
+| `↑`/`↓`, `PageUp`/`PageDown` | Move the cursor |
+| `Shift+↑`/`↓` | Select more lines |
+| `Enter` | Comment on the line, or the selected lines |
+| `d` | Go to a definition |
+| `n`/`N` | Next or previous change, on through the other files |
+| `Esc`/`q` | One step back: drop the selection, return from a definition, go to the file list. In the file list, leave a commit |
+| `←` | Straight to the file list |
+| `Shift+←`/`→` | Scroll sideways |
+| `o` | Open `$EDITOR` at the line. When you quit it, the review is as you left it |
 | `/` | Find a file, also one without changes, to read or comment on it |
+| `Space` | Menu |
 | `Space` `q`, `Ctrl+C` | Quit |
 
 ### Reviewing
 
-1. Press `Enter` in a diff to start selecting at the current hunk, or at the top of the screen if you have scrolled away from it. You can select any line, changed or not. `↑`/`↓` moves the line, `Shift+↑`/`↓` selects more lines. The footer says `SELECT` with the lines you have; outside this mode, `Shift+↑`/`↓` only scrolls.
-2. Press `Enter` again, write a question or a request, and press `Enter` to save it (`Alt+Enter` for a new line). Commented lines get a `●`.
-3. When you are done, press `Space` then `p`. If the top line says `agent waiting`, the agent gets all comments as one prompt. Otherwise they are copied; paste them to the agent.
+1. Go through the changes with `n`. You can comment on any line, changed or not.
+2. Press `Enter`, write a question or a request, and press `Enter` to save it (`Alt+Enter` for a new line). Commented lines get a `●`.
+3. When you are done, press `Space` then `s`. If the top line says `agent waiting`, the agent gets all comments as one prompt. Otherwise they are copied; paste them to the agent.
 
 | Key | Action |
 |-----|--------|
 | `Space` `c` | List comments: go to (`Enter`), edit (`e`), delete (`d`) |
-| `Space` `p` | Send the review to the waiting agent, or copy it if none is waiting, and move its comments to the history. Without new comments, it tells the agent so, or copies the last prompt again |
+| `Space` `s` | Send the review to the waiting agent, or copy it if none is waiting, and move its comments to the history. Without new comments, it tells the agent so, or copies the last prompt again |
 | `Space` `h` | Prompt history: copy again (`y`), mark as worked (`+`) or not (`-`) |
 
 ### Looking things up
 
-| Key | Action |
-|-----|--------|
-| `d` | While selecting: go to the definition of a name on the line. With several names, each gets a letter to press |
-| `Space` `o` | Back to where you pressed `d`, one step at a time |
-| `o` | Open `$EDITOR` at the line. When you quit it, the review is as you left it |
-
-You arrive with the definition selected, so `Enter` comments on it and `d` goes on from there.
+Press `d` to go to the definition of a name on the line. With several names, each gets a letter to press. In the definition you can comment, or press `d` again to go on. `Esc` takes you back, one step at a time.
 
 This uses the language's own server, which has to be installed: `rust-analyzer`, `pyright-langserver`, or `clangd`. It starts the first time you press `d`, and that time it has to read the project first, which can take a while in a large one. It then runs until you quit stage-rs. Language servers can write their own files in the project, such as `target/` or `.clangd/`, as they do with an editor.
 
 Only code as it is now can be looked up: not removed lines, and not lines of an old commit that have changed since.
 
-Auto-refresh pauses while you select and write, so the code doesn't move under you.
+When an agent changes the file you are in, the cursor stays on the same code. Auto-refresh pauses while you have several lines selected, and while you write.
 
 Unsent comments survive a restart. Sent prompts are Markdown files in `~/.local/share/stage-rs/prompts` (or under `$XDG_DATA_HOME`), with the branch, commit, and result at the top. You can add your own notes there, or ask an agent to look for patterns in what worked.
 
@@ -100,7 +102,6 @@ It tells the agent to open stage-rs in a split when it has changed code (herdr, 
 |-----|--------|
 | `Space` `B` | Blame, in a diff |
 | `Space` `l` | Git log: `Enter` shows the files of a commit, `q` in the file list goes back to your changes |
-| `Space` `r` | Refresh |
 | `Space` `T` | Next theme |
 
 ## License

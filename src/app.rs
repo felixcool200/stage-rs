@@ -18,7 +18,10 @@ use std::time::{Duration, Instant};
 /// Files larger than this (1 MB) require explicit confirmation to diff.
 const LARGE_FILE_THRESHOLD: u64 = 1_048_576;
 
-const NO_COMMENTS: &str = "No review comments (Enter on a diff to select lines)";
+const NO_COMMENTS: &str = "No review comments (Enter on a line writes one)";
+
+/// Lines kept visible above and below the cursor.
+const SCROLL_MARGIN: usize = 5;
 
 pub struct App {
     pub repo: GitRepo,
@@ -88,9 +91,7 @@ pub struct DiffState {
     pub left_lines: Vec<DiffLine>,
     pub right_lines: Vec<DiffLine>,
     pub hunks: Vec<Hunk>,
-    pub current_hunk: usize,
     pub scroll: usize,
-    pub max_scroll: usize,
     /// Last known viewport height (updated during render)
     pub viewport_height: usize,
     pub source: DiffSource,
@@ -98,8 +99,8 @@ pub struct DiffState {
     pub h_scroll: usize,
     /// Hash of the old and new content, to skip diffing unchanged files
     pub content_hash: u64,
-    /// Rows selected for a review comment (None = not selecting)
-    pub selection: Option<Selection>,
+    /// The cursor, and the rows selected with it
+    pub selection: Selection,
 }
 
 impl DiffState {
@@ -113,16 +114,87 @@ impl DiffState {
                 .all(|l| l.kind == git::DiffLineKind::Spacer)
     }
 
-    /// The row to act on when nothing is selected: where the current hunk
-    /// starts, or the top line if that's off screen.
-    fn start_row(&self) -> usize {
-        let visible = self.scroll..self.scroll + self.viewport_height;
-        self.hunks
-            .get(self.current_hunk)
-            .map(|h| h.display_start)
-            .filter(|row| visible.contains(row))
-            .unwrap_or(self.scroll)
-            .min(self.left_lines.len().saturating_sub(1))
+    /// The change the cursor is in, or the closest one above it.
+    pub fn current_hunk(&self) -> usize {
+        let cursor = self.selection.cursor;
+        let begun = self.hunks.partition_point(|h| h.display_start <= cursor);
+        begun.saturating_sub(1)
+    }
+
+    /// Put the cursor on a row, with some of the code above it in view.
+    fn go_to(&mut self, row: usize) {
+        self.selection = Selection::at(row);
+        self.scroll = row.saturating_sub(self.viewport_height / 3);
+        self.keep_cursor_in_view();
+    }
+
+    /// The first new line of a change, or its start if it only removes lines.
+    fn hunk_row(&self, hunk: &Hunk) -> usize {
+        (hunk.display_start..hunk.display_end)
+            .find(|&row| self.right_lines[row].line_no.is_some())
+            .unwrap_or(hunk.display_start)
+    }
+
+    /// Go to a change, with the lines it removes in view.
+    fn go_to_hunk(&mut self, index: usize) {
+        let Some(hunk) = self.hunks.get(index) else {
+            return self.go_to(0);
+        };
+        let (start, row) = (hunk.display_start, self.hunk_row(hunk));
+        self.go_to(start);
+        self.selection = Selection::at(row);
+        self.keep_cursor_in_view();
+    }
+
+    pub fn set_viewport_height(&mut self, height: usize) {
+        if self.viewport_height != height {
+            self.viewport_height = height;
+            self.keep_cursor_in_view();
+        }
+    }
+
+    fn scroll_margin(&self) -> usize {
+        SCROLL_MARGIN.min(self.viewport_height / 3)
+    }
+
+    /// The scroll offset that shows the end of the file.
+    fn last_scroll(&self) -> usize {
+        self.left_lines.len().saturating_sub(self.viewport_height)
+    }
+
+    fn keep_cursor_in_view(&mut self) {
+        let (cursor, margin) = (self.selection.cursor, self.scroll_margin());
+        let lowest = (cursor + margin + 1).saturating_sub(self.viewport_height);
+        let highest = cursor.saturating_sub(margin);
+        self.scroll = self.scroll.max(lowest).min(highest).min(self.last_scroll());
+    }
+
+    fn side(&self, old: bool) -> &[DiffLine] {
+        if old {
+            &self.left_lines
+        } else {
+            &self.right_lines
+        }
+    }
+
+    /// Where the code at the cursor is in a newer version of this file.
+    fn cursor_in(&self, newer: &DiffState) -> usize {
+        let row = self.selection.cursor;
+        let removed = self
+            .right_lines
+            .get(row)
+            .is_none_or(|l| l.line_no.is_none());
+        let texts = |ds: &DiffState| -> Vec<String> {
+            let lines = ds.side(removed).iter().filter(|l| l.line_no.is_some());
+            lines.map(|l| l.source().to_string()).collect()
+        };
+        let Some(line) = self.side(removed).get(row).and_then(|l| l.line_no) else {
+            return 0;
+        };
+        let line = git::follow_line(&texts(self), &texts(newer), line - 1) + 1;
+        let mut rows = newer.side(removed).iter();
+        rows.position(|l| l.line_no == Some(line))
+            .unwrap_or(newer.left_lines.len().saturating_sub(1))
     }
 }
 
@@ -134,6 +206,13 @@ pub struct Selection {
 }
 
 impl Selection {
+    fn at(row: usize) -> Self {
+        Self {
+            anchor: row,
+            cursor: row,
+        }
+    }
+
     pub fn rows(&self) -> std::ops::Range<usize> {
         self.anchor.min(self.cursor)..self.anchor.max(self.cursor) + 1
     }
@@ -186,15 +265,14 @@ pub enum Message {
     PageDown,
     ScrollLeft,
     ScrollRight,
-    PrevHunk,
-    NextHunk,
+    PrevChange,
+    NextChange,
     SwitchPanel,
-    Refresh,
+    Back,
     AutoRefresh,
     ToggleBlame,
     OpenEditor,
     GoToDefinition,
-    GoBack,
     // Read-only browsers
     OpenFilePicker,
     OpenGitLog,
@@ -203,12 +281,8 @@ pub enum Message {
     // Which-key
     OpenWhichKey,
     // Review
-    StartSelect,
-    SelectUp,
-    SelectDown,
     ExtendUp,
     ExtendDown,
-    CancelSelect,
     WriteComment,
     OpenCommentList,
     GoToComment,
@@ -303,17 +377,11 @@ impl App {
         in_diff
             .then_some(('B', "blame", ToggleBlame))
             .into_iter()
-            .chain(
-                self.can_go_back()
-                    .then_some(('o', "back from definition", GoBack)),
-            )
             .chain([
+                ('s', "send review", CopyReviewPrompt),
                 ('c', "review comments", OpenCommentList),
-                ('p', "send review", CopyReviewPrompt),
                 ('h', "prompt history", OpenPromptHistory),
-                ('f', "find file", OpenFilePicker),
                 ('l', "log", OpenGitLog),
-                ('r', "refresh", Refresh),
                 ('T', "next theme", CycleTheme),
                 ('q', "quit", Quit),
             ])
@@ -327,7 +395,7 @@ impl App {
 
     pub fn update(&mut self, msg: Message) -> Result<()> {
         // Don't jump to a definition when the user has gone on with something else
-        if self.looking_up.take().is_some() {
+        if !matches!(msg, Message::AutoRefresh) && self.looking_up.take().is_some() {
             self.status_message = None;
         }
         match msg {
@@ -336,7 +404,6 @@ impl App {
             Message::CycleTheme => self.handle_cycle_theme(),
             Message::Quit => self.handle_quit(),
             Message::CloseOverlay => self.overlay = Overlay::None,
-            Message::Refresh => self.handle_refresh()?,
             Message::AutoRefresh => {
                 self.handle_refresh()?;
                 self.last_refresh = Instant::now();
@@ -349,8 +416,9 @@ impl App {
             Message::PageDown => self.handle_page(true),
             Message::ScrollLeft => self.handle_scroll_left(),
             Message::ScrollRight => self.handle_scroll_right(),
-            Message::PrevHunk => self.handle_prev_hunk(),
-            Message::NextHunk => self.handle_next_hunk(),
+            Message::PrevChange => self.handle_go_to_change(false)?,
+            Message::NextChange => self.handle_go_to_change(true)?,
+            Message::Back => self.handle_back()?,
             Message::SwitchPanel => {
                 // When pressing Enter on a large-file placeholder, load the file
                 if self.active_panel == Panel::FileList && self.large_file_skipped.is_some() {
@@ -364,7 +432,6 @@ impl App {
             Message::ToggleBlame => self.handle_toggle_blame(),
             Message::OpenEditor => self.handle_open_editor(),
             Message::GoToDefinition => self.handle_go_to_definition()?,
-            Message::GoBack => self.handle_go_back()?,
 
             // ── Read-only browsers ───────────────────────────────────────
             Message::OpenFilePicker => self.handle_open_file_picker(),
@@ -378,12 +445,8 @@ impl App {
             }
 
             // ── Review ───────────────────────────────────────────────────
-            Message::StartSelect => self.handle_start_select(),
-            Message::SelectUp => self.move_selection(-1, false),
-            Message::SelectDown => self.move_selection(1, false),
-            Message::ExtendUp => self.move_selection(-1, true),
-            Message::ExtendDown => self.move_selection(1, true),
-            Message::CancelSelect => self.cancel_selection(),
+            Message::ExtendUp => self.move_cursor(-1, true),
+            Message::ExtendDown => self.move_cursor(1, true),
             Message::WriteComment => self.handle_write_comment(),
             Message::OpenCommentList => self.handle_open_comment_list(),
             Message::GoToComment => self.handle_go_to_comment()?,
@@ -438,33 +501,70 @@ impl App {
 
     // ── Navigation handlers ──────────────────────────────────────────────────
 
-    fn handle_prev_hunk(&mut self) {
+    /// Go to the next or previous change, on through the other files.
+    fn handle_go_to_change(&mut self, next: bool) -> Result<()> {
+        self.status_message = None;
         if let Some(ds) = &mut self.diff_state {
-            if ds.hunks.len() < 2 {
-                // Nowhere to jump, as in a new file: scroll instead
-                ds.scroll = ds.scroll.saturating_sub(1);
+            if self.active_panel == Panel::FileList {
+                // Begin with the file that is shown
+                self.active_panel = Panel::DiffView;
+                return Ok(());
             }
-            if !ds.hunks.is_empty() && ds.current_hunk > 0 {
-                ds.current_hunk -= 1;
-                let start = ds.hunks[ds.current_hunk].display_start;
-                let offset = ds.viewport_height / 3;
-                ds.scroll = start.saturating_sub(offset);
+            let cursor = ds.selection.cursor;
+            let mut hunks = ds.hunks.iter();
+            let index = if next {
+                hunks.position(|h| ds.hunk_row(h) > cursor)
+            } else {
+                hunks.rposition(|h| ds.hunk_row(h) < cursor)
+            };
+            if let Some(index) = index {
+                ds.go_to_hunk(index);
+                return Ok(());
             }
         }
+        if self.opened_file.is_some() {
+            self.status_message = Some("No more changes in this file (Esc: back)".into());
+            return Ok(());
+        }
+        let index = if next {
+            Some(self.selected_index + 1)
+        } else {
+            self.selected_index.checked_sub(1)
+        };
+        let Some((index, entry)) = index.and_then(|i| Some((i, self.file_entries.get(i)?))) else {
+            self.status_message = Some(if next {
+                "That was the last change (Space s: send review)".into()
+            } else {
+                "This is the first change".into()
+            });
+            return Ok(());
+        };
+        let path = entry.path.clone();
+        self.trail.clear();
+        self.show_file(&path, Some(index))?;
+        if let Some(ds) = &mut self.diff_state {
+            let last = ds.hunks.len().saturating_sub(1);
+            ds.go_to_hunk(if next { 0 } else { last });
+        }
+        Ok(())
     }
 
-    fn handle_next_hunk(&mut self) {
-        if let Some(ds) = &mut self.diff_state {
-            if ds.hunks.len() < 2 && ds.scroll + ds.viewport_height < ds.left_lines.len() {
-                ds.scroll += 1;
-            }
-            if !ds.hunks.is_empty() && ds.current_hunk < ds.hunks.len() - 1 {
-                ds.current_hunk += 1;
-                let start = ds.hunks[ds.current_hunk].display_start;
-                let offset = ds.viewport_height / 3;
-                ds.scroll = start.saturating_sub(offset);
-            }
+    /// One step back: drop the selected lines, then return from a definition,
+    /// then go to the file list.
+    fn handle_back(&mut self) -> Result<()> {
+        self.status_message = None;
+        if self.is_selecting() {
+            self.drop_selection();
+        } else if let Some(place) = self.trail.pop() {
+            let entry = place
+                .entry
+                .and_then(|e| self.find_entry(&e.path, &e.status));
+            self.show_file(&place.path, entry)?;
+            self.go_to_line(place.line, None);
+        } else {
+            self.active_panel = Panel::FileList;
         }
+        Ok(())
     }
 
     fn handle_scroll_left(&mut self) {
@@ -552,7 +652,7 @@ impl App {
             self.status_message = Some(format!("{} was deleted", ds.file_path));
             return;
         }
-        let row = ds.selection.map_or_else(|| ds.start_row(), |s| s.cursor);
+        let row = ds.selection.cursor.min(ds.right_lines.len());
         // Removed lines aren't in the file, so use the closest one that is
         let (before, after) = ds.right_lines.split_at(row);
         let line = after
@@ -564,12 +664,12 @@ impl App {
 
     // ── Definition handlers ──────────────────────────────────────────────────
 
-    /// Look up the name on the selected line, or let the user choose one.
+    /// Look up the name on the cursor line, or let the user choose one.
     fn handle_go_to_definition(&mut self) -> Result<()> {
         let Some(ds) = &self.diff_state else {
             return Ok(());
         };
-        let Some(line) = ds.selection.map(|s| &ds.right_lines[s.cursor]) else {
+        let Some(line) = ds.right_lines.get(ds.selection.cursor) else {
             return Ok(());
         };
         let file = self.repo.workdir().join(&ds.file_path);
@@ -623,7 +723,7 @@ impl App {
         let Some(ds) = &self.diff_state else {
             return Ok(());
         };
-        let Some(line) = ds.selection.map(|s| &ds.right_lines[s.cursor]) else {
+        let Some(line) = ds.right_lines.get(ds.selection.cursor) else {
             return Ok(());
         };
         let root = self.repo.workdir();
@@ -689,43 +789,26 @@ impl App {
             .map(|(i, _)| Some(i));
         for entry in entries.chain([None]).collect::<Vec<_>>() {
             self.show_file(&path, entry)?;
-            if self.select_line(line, text.as_deref()) {
+            if self.go_to_line(line, text.as_deref()) {
                 break;
             }
         }
         Ok(())
     }
 
-    /// Whether a definition was looked up that can be gone back from.
-    pub fn can_go_back(&self) -> bool {
-        !self.trail.is_empty()
-    }
-
-    fn handle_go_back(&mut self) -> Result<()> {
-        let Some(place) = self.trail.pop() else {
-            return Ok(());
-        };
-        let entry = place
-            .entry
-            .and_then(|e| self.find_entry(&e.path, &e.status));
-        self.show_file(&place.path, entry)?;
-        self.select_line(place.line, None);
-        Ok(())
-    }
-
-    /// The selected line.
+    /// The line the cursor is on.
     fn place(&self) -> Option<Place> {
         let ds = self.diff_state.as_ref()?;
         Some(Place {
             path: ds.file_path.clone(),
             entry: self.selected_file_entry().cloned(),
-            line: ds.right_lines[ds.selection?.cursor].line_no?,
+            line: ds.right_lines.get(ds.selection.cursor)?.line_no?,
         })
     }
 
-    /// Select a line of the file that is shown. False if it isn't there, or
+    /// Go to a line of the file that is shown. False if it isn't there, or
     /// isn't the expected `text`.
-    fn select_line(&mut self, line: usize, text: Option<&str>) -> bool {
+    fn go_to_line(&mut self, line: usize, text: Option<&str>) -> bool {
         let Some(ds) = &mut self.diff_state else {
             return false;
         };
@@ -736,12 +819,7 @@ impl App {
         let Some(row) = row else {
             return false;
         };
-        ds.selection = Some(Selection {
-            anchor: row,
-            cursor: row,
-        });
-        ds.scroll = row.saturating_sub(ds.viewport_height / 3);
-        Self::update_current_hunk_from_scroll(ds);
+        ds.go_to(row);
         true
     }
 
@@ -751,24 +829,23 @@ impl App {
     pub fn panel_context(&self) -> InputContext {
         match self.active_panel {
             Panel::FileList => InputContext::FileList,
-            Panel::DiffView if self.is_selecting() => InputContext::Select,
             Panel::DiffView => InputContext::DiffView,
         }
     }
 
-    /// While lines are being selected, auto-refresh is paused so the code
+    /// While several lines are selected, auto-refresh is paused so the code
     /// doesn't change under the reviewer.
     pub fn is_selecting(&self) -> bool {
         self.diff_state
             .as_ref()
-            .is_some_and(|ds| ds.selection.is_some())
+            .is_some_and(|ds| ds.selection.rows().len() > 1)
     }
 
     /// What is selected, such as "src/main.rs:12-14 (4 lines)".
     pub fn selection_label(&self) -> String {
         self.diff_state
             .as_ref()
-            .and_then(|ds| Comment::on_rows(ds, ds.selection?.rows()))
+            .and_then(|ds| Comment::on_rows(ds, ds.selection.rows()))
             .map(|mut c| {
                 // The header already says which commit is shown
                 c.commit = None;
@@ -777,77 +854,54 @@ impl App {
             .unwrap_or_default()
     }
 
-    fn handle_start_select(&mut self) {
-        // An old message would crowd out the selection keys in the footer
-        self.status_message = None;
-        let Some(ds) = self
-            .diff_state
-            .as_mut()
-            .filter(|d| !d.left_lines.is_empty())
-        else {
-            return;
-        };
-        let row = ds.start_row();
-        ds.selection = Some(Selection {
-            anchor: row,
-            cursor: row,
-        });
-    }
-
-    fn cancel_selection(&mut self) {
+    fn drop_selection(&mut self) {
         if let Some(ds) = &mut self.diff_state {
-            ds.selection = None;
+            ds.selection = Selection::at(ds.selection.cursor);
         }
     }
 
-    fn move_selection(&mut self, delta: isize, extend: bool) {
+    fn move_cursor(&mut self, delta: isize, extend: bool) {
+        self.status_message = None;
         let Some(ds) = &mut self.diff_state else {
             return;
         };
-        let Some(selection) = &mut ds.selection else {
-            return;
-        };
-        let last = ds.left_lines.len() - 1;
-        let row = selection.cursor.saturating_add_signed(delta).min(last);
-        selection.cursor = row;
+        let last = ds.left_lines.len().saturating_sub(1);
+        let cursor = &mut ds.selection.cursor;
+        *cursor = cursor.saturating_add_signed(delta).min(last);
         if !extend {
-            selection.anchor = row;
+            ds.selection = Selection::at(*cursor);
         }
-        self.status_message = None;
-        // Keep the cursor on screen, and the hunk counter in step with it
-        let last_visible_top = (row + 1).saturating_sub(ds.viewport_height);
-        ds.scroll = ds.scroll.clamp(last_visible_top, row);
-        let in_hunk = |h: &Hunk| (h.display_start..h.display_end).contains(&row);
-        if let Some(i) = ds.hunks.iter().position(in_hunk) {
-            ds.current_hunk = i;
-        }
+        ds.keep_cursor_in_view();
     }
 
     fn handle_page(&mut self, down: bool) {
+        self.status_message = None;
         let Some(ds) = &mut self.diff_state else {
             return;
         };
-        let page = ds.viewport_height.saturating_sub(1).max(1);
-        if ds.selection.is_some() {
-            let page = page as isize;
-            self.move_selection(if down { page } else { -page }, false);
+        let page = ds.viewport_height.saturating_sub(1).max(1) as isize;
+        let page = if down { page } else { -page };
+        let last = ds.left_lines.len().saturating_sub(1);
+        ds.scroll = ds.scroll.saturating_add_signed(page).min(ds.last_scroll());
+        // The cursor moves along, and only leaves the middle at the file's ends
+        let top = match ds.scroll {
+            0 => 0,
+            scroll => scroll + ds.scroll_margin(),
+        };
+        let bottom = if ds.scroll == ds.last_scroll() {
+            last
         } else {
-            ds.scroll = if down {
-                // Don't page past the end of the file
-                let last_page = ds.left_lines.len().saturating_sub(ds.viewport_height);
-                (ds.scroll + page).min(last_page.max(ds.scroll))
-            } else {
-                ds.scroll.saturating_sub(page)
-            };
-            Self::update_current_hunk_from_scroll(ds);
-        }
+            (ds.scroll + ds.viewport_height).saturating_sub(ds.scroll_margin() + 1)
+        };
+        let row = ds.selection.cursor.saturating_add_signed(page);
+        ds.selection = Selection::at(row.max(top).min(bottom));
     }
 
     fn handle_write_comment(&mut self) {
         let comment = self
             .diff_state
             .as_ref()
-            .and_then(|ds| Comment::on_rows(ds, ds.selection?.rows()));
+            .and_then(|ds| Comment::on_rows(ds, ds.selection.rows()));
         self.draft = comment.map(CommentDraft::new);
     }
 
@@ -940,9 +994,9 @@ impl App {
         });
         match saved {
             Ok(()) => {
-                self.cancel_selection();
+                self.drop_selection();
                 self.status_message = Some(format!(
-                    "Comment saved, {} to send (Space, p: send review)",
+                    "Comment saved, {} to send (Space s: send review)",
                     self.comments.len()
                 ));
             }
@@ -1014,8 +1068,7 @@ impl App {
             let row = (0..ds.left_lines.len()).find(|&row| comment.covers(ds, row));
             match row {
                 Some(row) => {
-                    ds.scroll = row.saturating_sub(ds.viewport_height / 3);
-                    Self::update_current_hunk_from_scroll(ds);
+                    ds.go_to(row);
                 }
                 None => {
                     self.status_message = Some("The commented lines have changed".into());
@@ -1092,7 +1145,7 @@ impl App {
                 })
         } else {
             (self.clipboard)(&prompt)
-                .map(|()| format!("Copied a prompt with {count} (Space p: copy again)"))
+                .map(|()| format!("Copied a prompt with {count} (Space s: copy again)"))
         };
         self.overlay = Overlay::None;
         self.status_message = Some(match handed_over {
@@ -1188,6 +1241,7 @@ impl App {
             _ => None,
         };
         self.commit = commit;
+        self.trail.clear();
         self.file_entries = files;
         self.selected_index = same_file.unwrap_or(0);
         self.opened_file = None;
@@ -1215,10 +1269,7 @@ impl App {
         if self.active_panel == Panel::FileList {
             return self.select_next_file(false);
         }
-        if let Some(ds) = &mut self.diff_state {
-            ds.scroll = ds.scroll.saturating_sub(1);
-            Self::update_current_hunk_from_scroll(ds);
-        }
+        self.move_cursor(-1, false);
         Ok(())
     }
 
@@ -1249,18 +1300,14 @@ impl App {
         if self.active_panel == Panel::FileList {
             return self.select_next_file(true);
         }
-        if let Some(ds) = &mut self.diff_state {
-            if ds.scroll < ds.max_scroll {
-                ds.scroll += 1;
-            }
-            Self::update_current_hunk_from_scroll(ds);
-        }
+        self.move_cursor(1, false);
         Ok(())
     }
 
     /// Move in the file list, around the ends. From a file that isn't in the
     /// list, go back to the one that was selected.
     fn select_next_file(&mut self, down: bool) -> Result<()> {
+        self.trail.clear();
         let count = self.file_entries.len();
         if self.opened_file.take().is_none() && count > 0 {
             let step = if down { 1 } else { count - 1 };
@@ -1304,29 +1351,6 @@ impl App {
         let same_entry = entries.position(|e| e.path == path && e.status == *status);
         // A file that moved sections (e.g. unstaged → staged) is still the same file
         same_entry.or_else(|| self.file_entries.iter().position(|e| e.path == path))
-    }
-
-    /// Update current_hunk to the hunk nearest the top visible area during scroll.
-    fn update_current_hunk_from_scroll(ds: &mut DiffState) {
-        // Use 1/3 offset only when there's room to scroll up; otherwise use the
-        // actual top of the viewport so early hunks in short files aren't skipped.
-        let offset = ds.viewport_height / 3;
-        let focus_line = if ds.scroll >= offset {
-            ds.scroll + offset
-        } else {
-            ds.scroll
-        };
-        // Find the hunk that contains focus_line, or the nearest one after it
-        for (i, hunk) in ds.hunks.iter().enumerate() {
-            if focus_line < hunk.display_end {
-                ds.current_hunk = i;
-                return;
-            }
-        }
-        // Past all hunks — select the last one
-        if !ds.hunks.is_empty() {
-            ds.current_hunk = ds.hunks.len() - 1;
-        }
     }
 
     /// Estimate the size of a file for the large-file check.
@@ -1388,39 +1412,33 @@ impl App {
                     return Ok(());
                 }
                 let (left_lines, right_lines, hunks) = git::compute_diff(&old, &new);
-                let max_scroll = left_lines.len().max(right_lines.len());
-                // Preserve scroll position when reloading the same file
-                let prev = self
-                    .diff_state
-                    .as_ref()
-                    .filter(|ds| ds.file_path == path && ds.source.commit() == source.commit());
-                let prev_hunk = prev
-                    .map(|ds| ds.current_hunk.min(hunks.len().saturating_sub(1)))
-                    .unwrap_or(0);
-                let prev_viewport = prev.map(|ds| ds.viewport_height).unwrap_or(24);
-                let prev_h_scroll = prev.map(|ds| ds.h_scroll).unwrap_or(0);
-                let prev_scroll = prev.map(|ds| ds.scroll);
-                let offset = prev_viewport / 3;
-                let scroll = prev_scroll.map(|s| s.min(max_scroll)).unwrap_or_else(|| {
-                    hunks
-                        .get(prev_hunk)
-                        .map(|h| h.display_start.saturating_sub(offset))
-                        .unwrap_or(0)
-                });
-                self.diff_state = Some(DiffState {
+                let prev = self.diff_state.as_ref();
+                let mut ds = DiffState {
                     file_path: path,
                     left_lines,
                     right_lines,
                     hunks,
-                    current_hunk: prev_hunk,
-                    scroll,
-                    max_scroll,
-                    viewport_height: prev_viewport,
+                    scroll: 0,
+                    viewport_height: prev.map_or(24, |ds| ds.viewport_height),
                     source,
-                    h_scroll: prev_h_scroll,
+                    h_scroll: 0,
                     content_hash,
-                    selection: None,
-                });
+                    selection: Selection::at(0),
+                };
+                let same_file = |prev: &&DiffState| {
+                    prev.file_path == ds.file_path && prev.source.commit() == source.commit()
+                };
+                if let Some(prev) = prev.filter(same_file) {
+                    // The file changed: stay on the same code, at the same height
+                    let row = prev.cursor_in(&ds);
+                    ds.selection = Selection::at(row);
+                    ds.scroll = (row + prev.scroll).saturating_sub(prev.selection.cursor);
+                    ds.h_scroll = prev.h_scroll;
+                    ds.keep_cursor_in_view();
+                } else {
+                    ds.go_to_hunk(0);
+                }
+                self.diff_state = Some(ds);
             }
             Err(_) => {
                 self.diff_state = None;
@@ -1500,61 +1518,6 @@ mod tests {
             selected: 0,
         }
         .is_active());
-    }
-
-    // ── update_current_hunk_from_scroll ──
-
-    fn make_diff_state_with_hunks() -> DiffState {
-        DiffState {
-            file_path: String::new(),
-            left_lines: Vec::new(),
-            right_lines: Vec::new(),
-            hunks: vec![
-                git::Hunk {
-                    display_start: 5,
-                    display_end: 10,
-                },
-                git::Hunk {
-                    display_start: 20,
-                    display_end: 25,
-                },
-                git::Hunk {
-                    display_start: 40,
-                    display_end: 50,
-                },
-            ],
-            current_hunk: 0,
-            scroll: 0,
-            max_scroll: 1000,
-            viewport_height: 30,
-            source: DiffSource::WorkingTree,
-            h_scroll: 0,
-            content_hash: 0,
-            selection: None,
-        }
-    }
-
-    #[test]
-    fn test_update_current_hunk_from_scroll() {
-        let mut ds = make_diff_state_with_hunks();
-        // With viewport=30, offset=10, scroll=6: focus_line = 6 (since 6 < 10)
-        // focus_line 6 is inside hunk 0 (5..10)
-        ds.scroll = 6;
-        App::update_current_hunk_from_scroll(&mut ds);
-        assert_eq!(ds.current_hunk, 0);
-
-        // scroll=15, offset=10: focus_line = 15+10 = 25, past hunk 1 (20..25), so hunk 2
-        ds.scroll = 15;
-        App::update_current_hunk_from_scroll(&mut ds);
-        assert_eq!(ds.current_hunk, 2);
-    }
-
-    #[test]
-    fn test_update_current_hunk_past_all() {
-        let mut ds = make_diff_state_with_hunks();
-        ds.scroll = 100;
-        App::update_current_hunk_from_scroll(&mut ds);
-        assert_eq!(ds.current_hunk, 2); // last hunk
     }
 
     // ── App::update() round-trip tests ──
@@ -1651,7 +1614,7 @@ mod tests {
         assert!(app.diff_state.is_some());
 
         tr.add_and_commit("hello.txt", "changed\n", "agent commit");
-        app.update(Message::Refresh).unwrap();
+        app.update(Message::AutoRefresh).unwrap();
 
         assert!(app.file_entries.is_empty());
         assert!(app.diff_state.is_none());
@@ -1868,12 +1831,8 @@ mod tests {
         // Rows: +new, one, -two, three
         use Message::*;
         assert_eq!(line_after(&[SwitchPanel, OpenEditor]), 1);
-        assert_eq!(line_after(&[StartSelect, SelectDown, OpenEditor]), 2);
-        assert_eq!(line_after(&[SelectDown, OpenEditor]), 3, "removed line");
-        assert!(
-            app.is_selecting(),
-            "the selection is still there afterwards"
-        );
+        assert_eq!(line_after(&[MoveDown, OpenEditor]), 2);
+        assert_eq!(line_after(&[MoveDown, OpenEditor]), 3, "removed line");
 
         select_path(&mut app, "gone.rs");
         app.update(OpenEditor).unwrap();
@@ -1932,16 +1891,13 @@ mod tests {
 
         // Rows: one, -two, +TWO, +new, three, -four
         use Message::*;
-        update_all(
-            &mut app,
-            &[SwitchPanel, StartSelect, ExtendDown, ExtendDown],
-        );
+        update_all(&mut app, &[SwitchPanel, MoveUp, ExtendDown, ExtendDown]);
         write_comment(&mut app, "Why uppercase?");
         assert!(!app.is_selecting());
         assert_eq!(app.comments[0].location(), "a.rs:2-3");
         assert_eq!(app.comments[0].excerpt, ["-two", "+TWO", "+\tnew"]);
 
-        update_all(&mut app, &[NextHunk, StartSelect]);
+        update_all(&mut app, &[NextChange]);
         write_comment(&mut app, "Keep this.");
         assert_eq!(app.comments[1].location(), "a.rs (removed, old line 4)");
 
@@ -1953,7 +1909,7 @@ mod tests {
         assert!(app.comments.is_empty());
         assert_eq!(
             app.status_message.as_deref(),
-            Some("Copied a prompt with 2 comments (Space p: copy again)")
+            Some("Copied a prompt with 2 comments (Space s: copy again)")
         );
 
         update_all(&mut app, &[OpenPromptHistory, MarkWorked]);
@@ -1977,21 +1933,96 @@ mod tests {
         let mut app = App::new(&tr.path_str()).unwrap();
         app.diff_state.as_mut().unwrap().viewport_height = 10;
         use Message::*;
-        update_all(&mut app, &[SwitchPanel, StartSelect, SelectUp]);
+        update_all(&mut app, &[SwitchPanel, MoveUp]);
 
         let state = |app: &App| {
             let ds = app.diff_state.as_ref().unwrap();
-            (ds.selection.unwrap().rows(), ds.scroll)
+            (ds.selection.rows(), ds.scroll)
         };
         assert_eq!(state(&app), (0..1, 0));
-        update_all(&mut app, &[SelectDown; 12]);
-        assert_eq!(state(&app), (12..13, 3));
+        update_all(&mut app, &[MoveDown; 12]);
+        assert_eq!(state(&app), (12..13, 6), "three lines below stay visible");
         update_all(&mut app, &[ExtendUp; 11]);
-        assert_eq!(state(&app), (1..13, 1));
-        update_all(&mut app, &[SelectDown; 60]);
+        assert_eq!(state(&app), (1..13, 0));
+        update_all(&mut app, &[MoveDown; 60]);
         assert_eq!(state(&app), (49..50, 40));
         app.update(PageUp).unwrap();
-        assert_eq!(state(&app), (40..41, 40));
+        assert_eq!(state(&app), (37..38, 31));
+
+        // The terminal gets smaller, down to no room for the diff at all
+        for height in [4, 0] {
+            app.diff_state.as_mut().unwrap().set_viewport_height(height);
+            update_all(&mut app, &[MoveDown, PageUp, PageDown, MoveUp]);
+        }
+    }
+
+    #[test]
+    fn test_next_change_goes_through_all_files() {
+        let tr = TestRepo::with_initial_commit();
+        tr.add_and_commit("a.txt", "1\n2\n3\n", "add a");
+        tr.write_file("a.txt", "one\n2\nthree\n");
+        tr.write_file("b.txt", "new\n");
+        let mut app = App::new(&tr.path_str()).unwrap();
+        let mut row_after = |message: Message| {
+            app.update(message).unwrap();
+            let ds = app.diff_state.as_ref().unwrap();
+            let done = app.status_message.is_some();
+            (ds.file_path.clone(), ds.selection.cursor, done)
+        };
+        use Message::*;
+
+        // Rows in a.txt: -1, +one, 2, -3, +three
+        assert_eq!(row_after(NextChange), ("a.txt".into(), 1, false));
+        assert_eq!(row_after(NextChange), ("a.txt".into(), 4, false));
+        assert_eq!(row_after(NextChange), ("b.txt".into(), 0, false));
+        assert_eq!(row_after(NextChange), ("b.txt".into(), 0, true));
+        assert_eq!(row_after(PrevChange), ("a.txt".into(), 4, false));
+        assert_eq!(row_after(PrevChange), ("a.txt".into(), 1, false));
+        assert_eq!(row_after(PrevChange), ("a.txt".into(), 1, true));
+    }
+
+    #[test]
+    fn test_cursor_stays_on_the_code_when_the_file_changes() {
+        let tr = TestRepo::with_initial_commit();
+        let lines = |from: usize| (from..=50).map(|i| format!("{i}\n")).collect::<String>();
+        tr.add_and_commit("a.txt", &lines(1), "add");
+        tr.write_file("a.txt", &lines(5));
+        let mut app = App::new(&tr.path_str()).unwrap();
+        app.diff_state.as_mut().unwrap().viewport_height = 10;
+        use Message::*;
+        update_all(&mut app, &[SwitchPanel]);
+        update_all(&mut app, &[MoveDown; 19]);
+        let state = |app: &App| {
+            let ds = app.diff_state.as_ref().unwrap();
+            let (row, scroll) = (ds.selection.cursor, ds.scroll);
+            let old = ds.left_lines[row].content.clone();
+            (old, ds.right_lines[row].content.clone(), row - scroll)
+        };
+        let before = state(&app);
+        assert_eq!(before, ("20".into(), "20".into(), 6));
+
+        tr.write_file("a.txt", &format!("new\nlines\n{}", lines(8)));
+        app.update(AutoRefresh).unwrap();
+        assert_eq!(state(&app), before, "code was added and removed above");
+
+        // On a removed line, which stays where it was
+        app.update(PrevChange).unwrap();
+        assert_eq!(state(&app).1, "new", "changes begin at their new code");
+        update_all(&mut app, &[MoveUp; 7]);
+        let removed = state(&app);
+        assert_eq!((removed.0.as_str(), removed.1.as_str()), ("1", ""));
+        tr.write_file("a.txt", &format!("other\n{}", lines(8)));
+        app.update(AutoRefresh).unwrap();
+        assert_eq!(state(&app).0, "1");
+
+        // The code is gone: go to what replaced it, and never out of the file
+        update_all(&mut app, &[MoveDown; 60]);
+        tr.write_file("a.txt", "x\ny\n");
+        app.update(AutoRefresh).unwrap();
+        assert_eq!(state(&app).1, "y");
+        tr.write_file("a.txt", "");
+        app.update(AutoRefresh).unwrap();
+        update_all(&mut app, &[MoveUp, ExtendDown, PageDown, GoToDefinition]);
     }
 
     #[test]
@@ -2004,11 +2035,10 @@ mod tests {
         let mut app = review_app(&tr.path_str(), &data);
         use Message::*;
         select_path(&mut app, "long.txt");
-        update_all(&mut app, &[SwitchPanel, StartSelect]);
-        update_all(&mut app, &[SelectDown; 39]);
+        update_all(&mut app, &[SwitchPanel]);
+        update_all(&mut app, &[MoveDown; 39]);
         write_comment(&mut app, "typo");
         select_path(&mut app, "other.txt");
-        update_all(&mut app, &[StartSelect]);
         write_comment(&mut app, "second");
 
         update_all(&mut app, &[OpenCommentList, EditComment]);
@@ -2019,6 +2049,7 @@ mod tests {
         update_all(&mut app, &[OpenCommentList, GoToComment]);
         let ds = app.diff_state.as_ref().unwrap();
         assert_eq!(ds.file_path, "long.txt");
+        assert_eq!(ds.selection.rows(), 39..40);
         assert!((ds.scroll..ds.scroll + ds.viewport_height).contains(&39));
 
         // The agent rewrites the file: the comment stays, but can't be located
@@ -2044,17 +2075,13 @@ mod tests {
         app.diff_state.as_mut().unwrap().viewport_height = 10;
         use Message::*;
 
-        // The whole file is one hunk, so the arrows scroll
-        update_all(
-            &mut app,
-            &[SwitchPanel, PageDown, NextHunk, NextHunk, PrevHunk],
-        );
-        assert_eq!(app.diff_state.as_ref().unwrap().scroll, 10);
-        // Selecting starts on screen, not back at the start of the hunk
-        update_all(&mut app, &[StartSelect, SelectDown, ExtendDown]);
+        update_all(&mut app, &[SwitchPanel, PageDown, PageUp, PageDown]);
+        let ds = app.diff_state.as_ref().unwrap();
+        assert_eq!((ds.scroll, ds.selection.rows()), (9, 12..13));
+        update_all(&mut app, &[MoveDown, ExtendDown]);
         write_comment(&mut app, "Does this exist already?");
-        assert_eq!(app.comments[0].location(), "new.rs:12-13");
-        assert_eq!(app.comments[0].excerpt, ["+line 12", "+line 13"]);
+        assert_eq!(app.comments[0].location(), "new.rs:14-15");
+        assert_eq!(app.comments[0].excerpt, ["+line 14", "+line 15"]);
 
         update_all(&mut app, &[PageDown; 9]);
         assert_eq!(
@@ -2076,7 +2103,7 @@ mod tests {
         use Message::*;
 
         // An unchanged line in a changed file
-        update_all(&mut app, &[SwitchPanel, StartSelect, SelectUp]);
+        update_all(&mut app, &[SwitchPanel, MoveUp, MoveUp]);
         write_comment(&mut app, "Can we reuse a?");
         assert_eq!(app.comments[0].location(), "changed.rs:1");
 
@@ -2093,7 +2120,7 @@ mod tests {
         };
         pick(&mut app, "untouched");
         assert_eq!(right_side_text(&app), ["one", "    two", "three"]);
-        update_all(&mut app, &[StartSelect, SelectDown]);
+        update_all(&mut app, &[MoveDown]);
         write_comment(&mut app, "And this?");
         assert_eq!(app.comments[1].location(), "lib/untouched.rs:2");
         assert_eq!(app.comments[1].excerpt, [" \ttwo"]);
@@ -2115,7 +2142,10 @@ mod tests {
 
         // Comments on files without changes can be opened too
         tr.write_file("lib/untouched.rs", "one\n\ttwo\nthree\n");
-        update_all(&mut app, &[Refresh, OpenCommentList, MoveDown, GoToComment]);
+        update_all(
+            &mut app,
+            &[AutoRefresh, OpenCommentList, MoveDown, GoToComment],
+        );
         assert_eq!(
             app.diff_state.as_ref().unwrap().file_path,
             "lib/untouched.rs"
@@ -2130,7 +2160,7 @@ mod tests {
         let data = tempfile::TempDir::new().unwrap();
         let mut app = review_app(&tr.path_str(), &data);
         use Message::*;
-        update_all(&mut app, &[SwitchPanel, StartSelect]);
+        update_all(&mut app, &[SwitchPanel]);
         write_comment(&mut app, "about main");
 
         let other = review_app(&wt_path.to_string_lossy(), &data);
@@ -2146,7 +2176,7 @@ mod tests {
         let data = tempfile::TempDir::new().unwrap();
         let mut app = review_app(&tr.path_str(), &data);
         use Message::*;
-        update_all(&mut app, &[SwitchPanel, StartSelect]);
+        update_all(&mut app, &[SwitchPanel]);
         write_comment(&mut app, "Why?");
         app.update(CopyReviewPrompt).unwrap();
         let prompt = COPIED.take();
@@ -2186,7 +2216,7 @@ mod tests {
         use Message::*;
 
         agent_waits(&mut app);
-        update_all(&mut app, &[SwitchPanel, StartSelect]);
+        update_all(&mut app, &[SwitchPanel]);
         write_comment(&mut app, "Why?");
         app.update(CopyReviewPrompt).unwrap();
         let message = app.status_message.as_deref();
@@ -2221,7 +2251,7 @@ mod tests {
         let mut app = review_app(&tr.path_str(), &data);
         let shown = |app: &App| {
             let ds = app.diff_state.as_ref().unwrap();
-            let line = &ds.right_lines[ds.selection.unwrap().cursor];
+            let line = &ds.right_lines[ds.selection.cursor];
             (
                 ds.file_path.clone(),
                 line.line_no,
@@ -2237,7 +2267,7 @@ mod tests {
             .position(|e| e.path == "a.rs" && unstaged(e))
             .unwrap();
         app.load_selected_diff().unwrap();
-        update_all(&mut app, &[SwitchPanel, StartSelect]);
+        update_all(&mut app, &[SwitchPanel]);
         let call = shown(&app);
         assert_eq!(call, ("a.rs".into(), Some(2), "\tf();".into()));
 
@@ -2259,17 +2289,22 @@ mod tests {
         write_comment(&mut app, "Use this");
         assert_eq!(app.comments[0].path, path);
 
-        let offers_back = |app: &App| {
-            let entries = app.build_which_key_entries();
-            entries.iter().any(|e| matches!(e.message, GoBack))
-        };
-        assert!(offers_back(&app));
-        app.update(GoBack).unwrap();
+        app.update(Back).unwrap();
         assert_eq!(shown(&app).0, "lib.rs");
         assert!(app.selected_file_entry().is_some_and(unstaged));
-        app.update(GoBack).unwrap();
+        // Selected lines come first
+        update_all(&mut app, &[ExtendUp, Back]);
+        assert_eq!(shown(&app).0, "lib.rs");
+        app.update(Back).unwrap();
         assert_eq!(shown(&app), call);
-        assert!(!offers_back(&app));
+        assert_eq!(app.active_panel, Panel::DiffView);
+        app.update(Back).unwrap();
+        assert_eq!(app.active_panel, Panel::FileList);
+
+        // Choosing another file means going on with something else
+        app.show_definition("f", &lib, 5).unwrap();
+        update_all(&mut app, &[SwitchPanel, MoveDown, SwitchPanel, Back]);
+        assert_eq!(app.active_panel, Panel::FileList);
     }
 
     #[test]
@@ -2282,7 +2317,7 @@ mod tests {
         use Message::*;
 
         // Rows: -old(x), +new(x)
-        update_all(&mut app, &[SwitchPanel, StartSelect, GoToDefinition]);
+        update_all(&mut app, &[SwitchPanel, MoveUp, GoToDefinition]);
         assert!(app.names.is_none());
         assert!(app
             .status_message
@@ -2290,12 +2325,12 @@ mod tests {
             .unwrap()
             .contains("not in the file"));
 
-        update_all(&mut app, &[SelectDown, GoToDefinition]);
+        update_all(&mut app, &[MoveDown, GoToDefinition]);
         assert_eq!(app.names.as_ref().unwrap().len(), 2);
         assert!(app.is_typing());
         let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         app.handle_text_event(&Event::Key(esc)).unwrap();
-        assert!(app.names.is_none() && app.looking_up.is_none() && app.is_selecting());
+        assert!(app.names.is_none() && app.looking_up.is_none());
     }
 
     #[test]
@@ -2329,7 +2364,7 @@ mod tests {
         assert_eq!(app.file_entries.len(), 1);
         assert_eq!(right_side_text(&app), ["one", "two"], "not the later edit");
 
-        update_all(&mut app, &[SwitchPanel, StartSelect]);
+        update_all(&mut app, &[SwitchPanel]);
         write_comment(&mut app, "Why two?");
         assert_eq!(app.comments[0].commit.as_ref(), Some(&commit));
         assert_eq!(commented_rows(&app), 1);
@@ -2410,7 +2445,7 @@ mod tests {
         let blocked = data.path().join("file");
         std::fs::write(&blocked, "").unwrap();
         app.store = Store::at(blocked);
-        update_all(&mut app, &[SwitchPanel, StartSelect]);
+        update_all(&mut app, &[SwitchPanel]);
         write_comment(&mut app, "precious");
         assert_eq!(app.draft.as_ref().unwrap().input.to_string(), "precious");
         let msg = app.status_message.as_deref().unwrap();

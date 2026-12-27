@@ -87,22 +87,15 @@ pub fn render_footer(app: &App, frame: &mut Frame, area: Rect) {
             .add_modifier(Modifier::BOLD),
     )];
 
-    if app.is_selecting() {
+    if let Some(ds) = &app.diff_state {
+        let place = match app.active_panel {
+            Panel::DiffView if !ds.left_lines.is_empty() => app.selection_label(),
+            _ => review::short_path(&ds.file_path),
+        };
         spans.push(Span::styled(
-            format!(" {} ", app.selection_label()),
+            format!(" {place} "),
             Style::default().fg(app.theme.fg),
         ));
-    } else if let Some(ds) = &app.diff_state {
-        spans.push(Span::styled(
-            format!(" {} ", review::short_path(&ds.file_path)),
-            Style::default().fg(app.theme.fg),
-        ));
-        if !ds.hunks.is_empty() {
-            spans.push(Span::styled(
-                format!("hunk {}/{} ", ds.current_hunk + 1, ds.hunks.len()),
-                Style::default().fg(app.theme.cyan),
-            ));
-        }
     }
 
     if let Some(msg) = &app.status_message {
@@ -113,16 +106,6 @@ pub fn render_footer(app: &App, frame: &mut Frame, area: Rect) {
     }
 
     spans.push(Span::styled(" | ", Style::default().fg(app.theme.fg_dim)));
-    if app.can_go_back() {
-        spans.push(Span::styled(
-            "Space o",
-            Style::default().fg(app.theme.yellow),
-        ));
-        spans.push(Span::styled(
-            ":back  ",
-            Style::default().fg(app.theme.fg_dim),
-        ));
-    }
     spans.extend(keymap::hint_line(app.panel_context(), &app.theme).spans);
 
     frame.render_widget(

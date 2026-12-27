@@ -1,6 +1,6 @@
 use color_eyre::{eyre::eyre, Result};
 use git2::{Oid, Repository, Tree};
-use similar::{ChangeTag, TextDiff};
+use similar::{Algorithm, ChangeTag, TextDiff};
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -163,6 +163,17 @@ fn get_tree_content(repo: &Repository, tree: &Tree, path: &str) -> Result<String
         .find_blob(entry.id())
         .map_err(|e| eyre!("not a blob: {e}"))?;
     Ok(String::from_utf8_lossy(blob.content()).to_string())
+}
+
+/// Where a line (counted from 0) is after the file changed. For a line that is
+/// gone, this is where it was.
+pub fn follow_line(old: &[String], new: &[String], line: usize) -> usize {
+    let changes = similar::capture_diff_slices(Algorithm::Myers, old, new);
+    let change = changes.iter().find(|c| c.old_range().contains(&line));
+    change.map_or(0, |c| {
+        let offset = line - c.old_range().start;
+        c.new_range().start + offset.min(c.new_range().len().saturating_sub(1))
+    })
 }
 
 /// Compute side-by-side diff lines and hunks.

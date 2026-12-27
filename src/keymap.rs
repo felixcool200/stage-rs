@@ -11,8 +11,6 @@ use ratatui::text::{Line, Span};
 pub enum InputContext {
     FileList,
     DiffView,
-    /// Selecting diff lines for a review comment
-    Select,
     // Overlay contexts
     GitLog,
     CommentList,
@@ -125,6 +123,12 @@ static FILE_LIST: &[Binding] = &[
         show_in_hint: true,
     },
     Binding {
+        keys: &[KeyBind::plain(Char('n'))],
+        label: "next change",
+        message: NextChange,
+        show_in_hint: true,
+    },
+    Binding {
         keys: &[KeyBind::plain(Char('/'))],
         label: "find file",
         message: OpenFilePicker,
@@ -144,11 +148,49 @@ static FILE_LIST: &[Binding] = &[
     },
 ];
 
+// Keys act on the code at the cursor. What is about the whole review, or is
+// rarely used, goes in the Space menu.
 static DIFF_VIEW: &[Binding] = &[
     Binding {
         keys: &[KeyBind::plain(Enter)],
-        label: "select lines",
-        message: StartSelect,
+        label: "comment",
+        message: WriteComment,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Char('d'))],
+        label: "definition",
+        message: GoToDefinition,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Char('n'))],
+        label: "next change",
+        message: NextChange,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::shift(Char('N'))],
+        label: "previous change",
+        message: PrevChange,
+        show_in_hint: false,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Esc), KeyBind::plain(Char('q'))],
+        label: "back",
+        message: Back,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::shift(Up)],
+        label: "select more",
+        message: ExtendUp,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::shift(Down)],
+        label: "select more",
+        message: ExtendDown,
         show_in_hint: true,
     },
     Binding {
@@ -158,56 +200,22 @@ static DIFF_VIEW: &[Binding] = &[
         show_in_hint: true,
     },
     Binding {
-        keys: &[KeyBind::shift(Down)],
-        label: "scroll",
-        message: MoveDown,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::shift(Up)],
-        label: "scroll",
-        message: MoveUp,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Up)],
-        label: "hunks",
-        message: PrevHunk,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Down)],
-        label: "hunks",
-        message: NextHunk,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::shift(Left)],
-        label: "scroll",
-        message: ScrollLeft,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::shift(Right)],
-        label: "scroll",
-        message: ScrollRight,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[
-            KeyBind::plain(Left),
-            KeyBind::plain(Esc),
-            KeyBind::plain(Char('q')),
-        ],
-        label: "files",
-        message: SwitchPanel,
-        show_in_hint: false,
-    },
-    Binding {
         keys: &[KeyBind::plain(Char(' '))],
         label: "commands",
         message: OpenWhichKey,
         show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Up)],
+        label: "move",
+        message: MoveUp,
+        show_in_hint: false,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Down)],
+        label: "move",
+        message: MoveDown,
+        show_in_hint: false,
     },
     Binding {
         keys: &[KeyBind::plain(KeyCode::PageUp)],
@@ -219,6 +227,24 @@ static DIFF_VIEW: &[Binding] = &[
         keys: &[KeyBind::plain(KeyCode::PageDown)],
         label: "page",
         message: Message::PageDown,
+        show_in_hint: false,
+    },
+    Binding {
+        keys: &[KeyBind::shift(Left)],
+        label: "scroll",
+        message: ScrollLeft,
+        show_in_hint: false,
+    },
+    Binding {
+        keys: &[KeyBind::shift(Right)],
+        label: "scroll",
+        message: ScrollRight,
+        show_in_hint: false,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Left)],
+        label: "files",
+        message: SwitchPanel,
         show_in_hint: false,
     },
     Binding {
@@ -256,79 +282,6 @@ static GIT_LOG: &[Binding] = &[
     },
 ];
 
-static SELECT: &[Binding] = &[
-    Binding {
-        keys: &[KeyBind::plain(Enter)],
-        label: "comment",
-        message: WriteComment,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Char('d'))],
-        label: "definition",
-        message: GoToDefinition,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Up)],
-        label: "move",
-        message: SelectUp,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Down)],
-        label: "move",
-        message: SelectDown,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::shift(Up)],
-        label: "select more",
-        message: ExtendUp,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::shift(Down)],
-        label: "select more",
-        message: ExtendDown,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Char('o'))],
-        label: "editor",
-        message: OpenEditor,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[
-            KeyBind::plain(Esc),
-            KeyBind::plain(Left),
-            KeyBind::plain(Char('q')),
-        ],
-        label: "cancel",
-        message: CancelSelect,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::plain(KeyCode::PageUp)],
-        label: "page",
-        message: Message::PageUp,
-        show_in_hint: false,
-    },
-    Binding {
-        keys: &[KeyBind::plain(KeyCode::PageDown)],
-        label: "page",
-        message: Message::PageDown,
-        show_in_hint: false,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Char(' '))],
-        label: "commands",
-        message: OpenWhichKey,
-        show_in_hint: false,
-    },
-];
-
 static COMMENT_LIST: &[Binding] = &[
     Binding {
         keys: &[KeyBind::plain(Down)],
@@ -361,7 +314,7 @@ static COMMENT_LIST: &[Binding] = &[
         show_in_hint: true,
     },
     Binding {
-        keys: &[KeyBind::plain(Char('p'))],
+        keys: &[KeyBind::plain(Char('s'))],
         label: "send review",
         message: CopyReviewPrompt,
         show_in_hint: true,
@@ -420,7 +373,6 @@ fn bindings_for(ctx: InputContext) -> &'static [Binding] {
         InputContext::FileList => FILE_LIST,
         InputContext::DiffView => DIFF_VIEW,
         InputContext::GitLog => GIT_LOG,
-        InputContext::Select => SELECT,
         InputContext::CommentList => COMMENT_LIST,
         InputContext::PromptHistory => PROMPT_HISTORY,
     }
@@ -501,7 +453,6 @@ mod tests {
         InputContext::FileList,
         InputContext::DiffView,
         InputContext::GitLog,
-        InputContext::Select,
         InputContext::CommentList,
         InputContext::PromptHistory,
     ];
@@ -528,11 +479,7 @@ mod tests {
             ));
             assert!(matches!(
                 resolve(InputContext::DiffView, key(code)),
-                Some(Message::SwitchPanel)
-            ));
-            assert!(matches!(
-                resolve(InputContext::Select, key(code)),
-                Some(Message::CancelSelect)
+                Some(Message::Back)
             ));
         }
     }
@@ -617,30 +564,27 @@ mod tests {
         assert!(resolve(InputContext::FileList, key(KeyCode::Char('z'))).is_none());
     }
 
-    // ── DiffView context: plain arrows = hunks, shift = scroll ──
+    // ── DiffView context ──
 
     #[test]
-    fn test_diff_arrows_jump_hunks() {
-        assert!(matches!(
-            resolve(InputContext::DiffView, key(KeyCode::Down)),
-            Some(Message::NextHunk)
-        ));
-        assert!(matches!(
-            resolve(InputContext::DiffView, key(KeyCode::Up)),
-            Some(Message::PrevHunk)
-        ));
-    }
-
-    #[test]
-    fn test_diff_shift_arrows_scroll() {
+    fn test_diff_keys_do_one_thing_each() {
+        let plain = KeyModifiers::NONE;
+        let shift = KeyModifiers::SHIFT;
         let cases = [
-            (KeyCode::Down, "MoveDown"),
-            (KeyCode::Up, "MoveUp"),
-            (KeyCode::Left, "ScrollLeft"),
-            (KeyCode::Right, "ScrollRight"),
+            (KeyCode::Down, plain, "MoveDown"),
+            (KeyCode::Up, plain, "MoveUp"),
+            (KeyCode::Down, shift, "ExtendDown"),
+            (KeyCode::Up, shift, "ExtendUp"),
+            (KeyCode::Left, shift, "ScrollLeft"),
+            (KeyCode::Right, shift, "ScrollRight"),
+            (KeyCode::Char('n'), plain, "NextChange"),
+            // Terminals report a capital letter with Shift
+            (KeyCode::Char('N'), shift, "PrevChange"),
+            (KeyCode::Char('d'), plain, "GoToDefinition"),
+            (KeyCode::Enter, plain, "WriteComment"),
         ];
-        for (code, expected) in cases {
-            let msg = resolve(InputContext::DiffView, key_mod(code, KeyModifiers::SHIFT));
+        for (code, modifiers, expected) in cases {
+            let msg = resolve(InputContext::DiffView, key_mod(code, modifiers));
             assert_eq!(format!("{msg:?}"), format!("Some({expected})"));
         }
     }
@@ -650,18 +594,6 @@ mod tests {
         assert!(matches!(
             resolve(InputContext::DiffView, key(KeyCode::Left)),
             Some(Message::SwitchPanel)
-        ));
-    }
-
-    #[test]
-    fn test_enter_selects_then_writes_a_comment() {
-        assert!(matches!(
-            resolve(InputContext::DiffView, key(KeyCode::Enter)),
-            Some(Message::StartSelect)
-        ));
-        assert!(matches!(
-            resolve(InputContext::Select, key(KeyCode::Enter)),
-            Some(Message::WriteComment)
         ));
     }
 

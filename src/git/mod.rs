@@ -8,7 +8,7 @@ use color_eyre::Result;
 use git2::{Oid, Repository};
 use std::path::Path;
 
-pub use diff::{compute_diff, DiffLine, DiffLineKind, DiffSource, Hunk};
+pub use diff::{compute_diff, follow_line, DiffLine, DiffLineKind, DiffSource, Hunk};
 pub(crate) use log::format_timestamp;
 pub use log::{BlameLine, LogEntry};
 pub use status::{FileEntry, FileStatus};

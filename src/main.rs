@@ -116,7 +116,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
         app.term_height = term_height;
         if let Some(ds) = &mut app.diff_state {
             // body height = term_height - header(1) - footer(1), each diff panel has 2 border rows
-            ds.viewport_height = term_height.saturating_sub(4);
+            ds.set_viewport_height(term_height.saturating_sub(4));
         }
         if let Some((file, line)) = app.pending_editor.take() {
             app.status_message = open_editor(terminal, app.repo.workdir(), &file, line)?;

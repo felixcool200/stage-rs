@@ -45,9 +45,9 @@ pub fn render_left(app: &App, frame: &mut Frame, area: Rect) {
         .skip(ds.scroll)
         .take(visible_height)
         .map(|(i, dl)| {
-            let highlight = get_line_highlight(ds, i, is_focused);
+            let current = is_focused && in_current_hunk(ds, i);
             let line_num = line_number(app, ds, i, dl);
-            let (num_style, text_style) = line_styles(&dl.kind, &highlight, theme);
+            let (num_style, text_style) = line_styles(&dl.kind, current, theme);
 
             let mut spans = Vec::new();
 
@@ -71,15 +71,15 @@ pub fn render_left(app: &App, frame: &mut Frame, area: Rect) {
 
     let paragraph = Paragraph::new(lines).block(block);
     frame.render_widget(paragraph, area);
-    highlight_selection(ds, theme, frame, area);
+    if is_focused {
+        highlight_selection(ds, theme, frame, area);
+    }
 }
 
-/// Colour the selected rows from border to border, so that blank lines and the
+/// Colour the cursor and the selected rows from border to border, so that blank lines and the
 /// side without text show up as selected too.
 fn highlight_selection(ds: &DiffState, theme: &Theme, frame: &mut Frame, panel: Rect) {
-    let Some(selection) = &ds.selection else {
-        return;
-    };
+    let selection = &ds.selection;
     let inner = panel.inner(Margin::new(1, 1));
     for (y, row) in inner.rows().zip(ds.scroll..) {
         if row == selection.cursor {
@@ -118,7 +118,7 @@ pub fn render_right(app: &App, frame: &mut Frame, area: Rect) {
             let mode_info = if ds.hunks.is_empty() {
                 String::new()
             } else {
-                format!(" [hunk {}/{}]", ds.current_hunk + 1, ds.hunks.len())
+                format!(" [hunk {}/{}]", ds.current_hunk() + 1, ds.hunks.len())
             };
             format!(
                 " {side}{}{staged}{mode_info} ",
@@ -172,10 +172,10 @@ pub fn render_right(app: &App, frame: &mut Frame, area: Rect) {
         .skip(ds.scroll)
         .take(visible_height)
         .map(|(i, dl)| {
-            let highlight = get_line_highlight(ds, i, is_focused);
+            let current = is_focused && in_current_hunk(ds, i);
 
             let line_num = line_number(app, ds, i, dl);
-            let (num_style, text_style) = line_styles(&dl.kind, &highlight, theme);
+            let (num_style, text_style) = line_styles(&dl.kind, current, theme);
 
             let mut spans = vec![Span::styled(line_num, num_style)];
             let visible = skip_chars(&dl.content, ds.h_scroll);
@@ -190,7 +190,9 @@ pub fn render_right(app: &App, frame: &mut Frame, area: Rect) {
 
     let paragraph = Paragraph::new(lines).block(block);
     frame.render_widget(paragraph, main_area);
-    highlight_selection(ds, theme, frame, main_area);
+    if is_focused {
+        highlight_selection(ds, theme, frame, main_area);
+    }
     label_names(app, ds, frame, main_area);
 
     super::overview_bar::render(
@@ -203,12 +205,12 @@ pub fn render_right(app: &App, frame: &mut Frame, area: Rect) {
     );
 }
 
-/// Put a letter on each name of the selected line, to choose one with.
+/// Put a letter on each name of the cursor line, to choose one with.
 fn label_names(app: &App, ds: &DiffState, frame: &mut Frame, panel: Rect) {
-    let (Some(names), Some(selection)) = (&app.names, &ds.selection) else {
+    let Some(names) = &app.names else {
         return;
     };
-    let row = selection.cursor;
+    let row = ds.selection.cursor;
     let line = &ds.right_lines[row];
     let inner = panel.inner(Margin::new(1, 1));
     let text_start = Span::raw(line_number(app, ds, row, line)).width();
@@ -245,34 +247,12 @@ fn line_number(app: &App, ds: &DiffState, row: usize, dl: &DiffLine) -> String {
     format!("{n:>4}{}", if commented { '●' } else { ' ' })
 }
 
-#[derive(PartialEq, Eq)]
-enum LineHighlight {
-    None,
-    CurrentHunk,
-    Selected,
-}
-
-fn get_line_highlight(ds: &DiffState, display_row: usize, is_focused: bool) -> LineHighlight {
-    if !is_focused {
-        return LineHighlight::None;
-    }
-    if let Some(selection) = &ds.selection {
-        return if selection.rows().contains(&display_row) {
-            LineHighlight::Selected
-        } else {
-            LineHighlight::None
-        };
-    }
-    match ds.hunks.get(ds.current_hunk) {
-        Some(hunk)
-            if display_row >= hunk.display_start
-                && display_row < hunk.display_end
-                && ds.left_lines[display_row].hunk_index.is_some() =>
-        {
-            LineHighlight::CurrentHunk
-        }
-        _ => LineHighlight::None,
-    }
+/// Whether a row belongs to the change that the cursor is in.
+fn in_current_hunk(ds: &DiffState, row: usize) -> bool {
+    ds.hunks.get(ds.current_hunk()).is_some_and(|hunk| {
+        let rows = hunk.display_start..hunk.display_end;
+        rows.contains(&row) && rows.contains(&ds.selection.cursor)
+    })
 }
 
 /// Push syntax-highlighted spans for a line's content, falling back to a single styled span.
@@ -322,22 +302,11 @@ fn truncate_str(s: &str, max_len: usize) -> String {
     }
 }
 
-fn line_styles(kind: &DiffLineKind, highlight: &LineHighlight, theme: &Theme) -> (Style, Style) {
-    let (bg, change_bg_boost) = match highlight {
-        LineHighlight::Selected => {
-            let style = Style::default().bg(theme.selection_bg);
-            let fg = match kind {
-                DiffLineKind::Removed => theme.red,
-                DiffLineKind::Added => theme.green,
-                DiffLineKind::Equal | DiffLineKind::Spacer => theme.fg,
-            };
-            return (
-                style.fg(theme.yellow).add_modifier(Modifier::BOLD),
-                style.fg(fg),
-            );
-        }
-        LineHighlight::CurrentHunk => (theme.diff_hunk_bg, true),
-        LineHighlight::None => (theme.bg, false),
+fn line_styles(kind: &DiffLineKind, current_hunk: bool, theme: &Theme) -> (Style, Style) {
+    let bg = if current_hunk {
+        theme.diff_hunk_bg
+    } else {
+        theme.bg
     };
 
     match kind {
@@ -347,7 +316,7 @@ fn line_styles(kind: &DiffLineKind, highlight: &LineHighlight, theme: &Theme) ->
         ),
         DiffLineKind::Removed => (
             Style::default().fg(theme.fg_dim).bg(bg),
-            Style::default().fg(theme.red).bg(if change_bg_boost {
+            Style::default().fg(theme.red).bg(if current_hunk {
                 theme.diff_removed_bg_bright
             } else {
                 theme.diff_removed_bg
@@ -355,7 +324,7 @@ fn line_styles(kind: &DiffLineKind, highlight: &LineHighlight, theme: &Theme) ->
         ),
         DiffLineKind::Added => (
             Style::default().fg(theme.fg_dim).bg(bg),
-            Style::default().fg(theme.green).bg(if change_bg_boost {
+            Style::default().fg(theme.green).bg(if current_hunk {
                 theme.diff_added_bg_bright
             } else {
                 theme.diff_added_bg

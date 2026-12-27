@@ -89,11 +89,11 @@ mod tests {
 
         tr.add_and_commit("new.txt", "brand new\n", "commit it");
         app.opened_file = Some("new.txt".into());
-        app.update(Message::Refresh).unwrap();
+        app.update(Message::AutoRefresh).unwrap();
         assert!(!has_left_panel(&app), "unchanged file");
 
         tr.write_file("new.txt", "edited\n");
-        app.update(Message::Refresh).unwrap();
+        app.update(Message::AutoRefresh).unwrap();
         assert!(has_left_panel(&app), "edited file");
     }
 
@@ -104,11 +104,7 @@ mod tests {
         tr.write_file("a.txt", "one\n\nnew\n");
         let mut app = App::new(&tr.path_str()).unwrap();
         // Rows: one, -old, + (blank), +new
-        for msg in [
-            Message::SwitchPanel,
-            Message::StartSelect,
-            Message::ExtendDown,
-        ] {
+        for msg in [Message::SwitchPanel, Message::MoveUp, Message::ExtendDown] {
             app.update(msg).unwrap();
         }
 

@@ -44,7 +44,7 @@ When an overlay is active, `event.rs` picks that overlay's `InputContext`; other
 - **`lsp.rs`** — Go to definition. One thread per language server, started by the first question to it, so a slow server never blocks the screen; the main loop collects the answer with `App::check_definition`. `SERVERS` lists the languages. The servers can write their own files in the repository (`target/`, `.clangd/`, `.cache/`); stage-rs itself still writes nothing.
 - **`text_input.rs`** — Multi-line text editing for the comment box.
 - **`overlays/`** — Overlays that own their renderer, and their state where they have any: `comment_draft.rs`, `comment_list.rs`, `file_picker.rs`, `prompt_history.rs`. Other overlays still live inline in `app.rs` / `ui/popup.rs`.
-- **`keymap.rs`** — Table-driven key resolution with `InputContext` (FileList, DiffView, Select, plus one per overlay) determining which bindings are active. Hint lines in the UI are derived from the same tables.
+- **`keymap.rs`** — Table-driven key resolution with `InputContext` (FileList, DiffView, plus one per overlay) determining which bindings are active. Hint lines in the UI are derived from the same tables.
 - **`ui/`** — Pure rendering. Two-panel layout: file list (30 cols fixed) + side-by-side diff (50/50 split, or only the new side for new and unchanged files). Overlays render on top via `popup.rs`. `diff_view.rs` also renders blame annotations.
 - **`theme.rs`** — Color theme system (default, Dracula). `Theme` struct defines all palette colors and diff backgrounds.
 - **`syntax.rs`** — Syntax highlighting via syntect. `Highlighter` wraps syntect and produces ratatui `Span`s with per-line coloring.
@@ -55,7 +55,7 @@ Tests live in `#[cfg(test)] mod tests` blocks beside the code they exercise. Uni
 
 ### Following external changes
 
-The viewer only learns about changes by polling: auto-refresh runs every 2 sec, but pauses while an overlay, the which-key popup, or the comment box is open, and while lines are being selected. On refresh the selection follows the selected file by path (and status section when the file appears twice), so the view doesn't jump when the agent stages or commits something. A conflicted file is shown as a regular diff against HEAD, markers included. A failed refresh is shown in the status bar and never exits the app; if the viewed worktree was deleted, the view is emptied.
+The viewer only learns about changes by polling: auto-refresh runs every 2 sec, but pauses while an overlay, the which-key popup, or the comment box is open, and while more than one line is selected. When the shown file changes, `DiffState::cursor_in` keeps the cursor on the same code. On refresh the selection follows the selected file by path (and status section when the file appears twice), so the view doesn't jump when the agent stages or commits something. A conflicted file is shown as a regular diff against HEAD, markers included. A failed refresh is shown in the status bar and never exits the app; if the viewed worktree was deleted, the view is emptied.
 
 ### Agents
 
@@ -80,7 +80,8 @@ Prompts are copied by piping them to system clipboard tools (`wl-copy`, `xclip`,
 
 - `Overlay` variants: GitLog, CommentList, PromptHistory, FilePicker. Each has an `InputContext` in `keymap.rs` and a renderer in `ui/popup.rs` or `overlays/`.
 - `DiffLine.content` has tabs expanded for display. Use `source()` for text that leaves the app, and `line_no` for file line numbers; display rows are not file lines.
+- There is no selection mode: `DiffState.selection` is always there, usually one row (the cursor). Keys by themselves act on the code at the cursor; the Space menu (`build_which_key_entries`) is for the whole review and rarer commands.
 - `App.pending_editor` is set by `Message::OpenEditor`; the main loop then hands the terminal to `$EDITOR` and takes it back when it exits.
 - `App.commit` is the commit being reviewed. Its files then fill `file_entries`, so the file list, diff, and comments work the same as for uncommitted changes. `Comment.commit` ties a comment to it.
-- `App.trail` holds the lines where definitions were looked up, for `Space` `o`. A definition in a library is shown by its absolute path, and can be commented on like any other file.
+- `App.trail` holds the lines where definitions were looked up, for `Esc`. Choosing another file clears it. A definition in a library is shown by its absolute path, and can be commented on like any other file.
 - `App.opened_file` is a file without changes, from the file picker or a definition. While it is set, it is shown instead of the selected entry; moving in the file list clears it.

@@ -25,6 +25,13 @@ pub(crate) struct ParsedConflicts {
     pub right_name: String,
 }
 
+/// Whether `line` is a conflict marker: exactly seven of `ch`, then whitespace
+/// or the end of the line. Longer runs are content, such as a heading underline.
+fn is_marker(line: &str, ch: char) -> bool {
+    let rest = line.trim_start_matches(ch);
+    line.len() - rest.len() == 7 && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
 pub fn parse_conflicts(content: &str) -> Option<ParsedConflicts> {
     let lines: Vec<&str> = content.lines().collect();
     let mut sections = Vec::new();
@@ -35,7 +42,7 @@ pub fn parse_conflicts(content: &str) -> Option<ParsedConflicts> {
     let mut right_name = String::new();
 
     while i < lines.len() {
-        if lines[i].starts_with("<<<<<<<") {
+        if is_marker(lines[i], '<') {
             in_prefix = false;
             // Extract left branch name from "<<<<<<< NAME"
             if left_name.is_empty() {
@@ -43,13 +50,17 @@ pub fn parse_conflicts(content: &str) -> Option<ParsedConflicts> {
             }
             let mut ours = Vec::new();
             i += 1;
-            while i < lines.len() && !lines[i].starts_with("=======") {
+            while i < lines.len() && !is_marker(lines[i], '|') && !is_marker(lines[i], '=') {
                 ours.push(lines[i].to_string());
+                i += 1;
+            }
+            // merge.conflictStyle=diff3 puts the common ancestor after "|||||||"
+            while i < lines.len() && !is_marker(lines[i], '=') {
                 i += 1;
             }
             i += 1; // skip =======
             let mut theirs = Vec::new();
-            while i < lines.len() && !lines[i].starts_with(">>>>>>>") {
+            while i < lines.len() && !is_marker(lines[i], '>') {
                 theirs.push(lines[i].to_string());
                 i += 1;
             }
@@ -60,7 +71,7 @@ pub fn parse_conflicts(content: &str) -> Option<ParsedConflicts> {
             i += 1; // skip >>>>>>>
                     // Collect suffix lines until next conflict or end
             let mut suffix = Vec::new();
-            while i < lines.len() && !lines[i].starts_with("<<<<<<<") {
+            while i < lines.len() && !is_marker(lines[i], '<') {
                 suffix.push(lines[i].to_string());
                 i += 1;
             }
@@ -163,5 +174,24 @@ mod tests {
             vec!["theirs".to_string(), "more theirs".to_string()]
         );
         assert_eq!(parsed.right_name, "right");
+    }
+
+    #[test]
+    fn test_parse_diff3_leaves_base_out_of_ours() {
+        // A recursive merge can nest longer markers inside the base
+        let content = "<<<<<<< HEAD\nours\n||||||| 1234567\n<<<<<<<<< a\nbase\n=========\nbase\n>>>>>>>>> b\n=======\ntheirs\n>>>>>>> feature\ntail\n";
+        let parsed = parse_conflicts(content).expect("should parse");
+        assert_eq!(parsed.sections.len(), 1);
+        assert_eq!(parsed.sections[0].ours, ["ours"]);
+        assert_eq!(parsed.sections[0].theirs, ["theirs"]);
+        assert_eq!(parsed.sections[0].suffix, ["tail"]);
+    }
+
+    #[test]
+    fn test_parse_heading_underline_is_not_a_marker() {
+        let content = "<<<<<<< HEAD\nTitle\n==========\n=======\nOther\n>>>>>>> feature\n";
+        let parsed = parse_conflicts(content).expect("should parse");
+        assert_eq!(parsed.sections[0].ours, ["Title", "=========="]);
+        assert_eq!(parsed.sections[0].theirs, ["Other"]);
     }
 }

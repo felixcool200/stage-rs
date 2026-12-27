@@ -4,7 +4,7 @@ use crate::theme::Theme;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, ListItem, Paragraph};
 use ratatui::Frame;
 
 pub fn render(app: &App, frame: &mut Frame) {
@@ -29,6 +29,9 @@ pub fn render(app: &App, frame: &mut Frame) {
         Overlay::None => {}
         Overlay::GitLog { entries, selected } => {
             render_git_log(frame, entries, *selected, theme);
+        }
+        Overlay::References(state) => {
+            crate::overlays::references::render(state, &app.highlighter, theme, frame);
         }
         Overlay::CommentList { selected } => {
             crate::overlays::comment_list::render(&app.comments, *selected, theme, frame);
@@ -82,15 +85,7 @@ fn render_git_log(
         })
         .collect();
 
-    let list = List::new(items).block(block).highlight_style(
-        Style::default()
-            .bg(theme.fg_dim)
-            .add_modifier(Modifier::BOLD),
-    );
-
-    let mut state = ListState::default();
-    state.select(Some(selected));
-    frame.render_stateful_widget(list, area, &mut state);
+    super::render_list(items, block, selected, theme, frame, area);
 }
 
 fn render_which_key(frame: &mut Frame, entries: &[WhichKeyEntry], theme: &Theme) {

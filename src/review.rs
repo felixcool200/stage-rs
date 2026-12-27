@@ -91,6 +91,23 @@ impl Comment {
         }
     }
 
+    /// The location and the code, to paste in a message to someone.
+    pub fn snippet(&self) -> String {
+        // Only removed code next to other code needs the diff column
+        let removed = self.excerpt.iter().filter(|l| l.starts_with('-')).count();
+        let (language, column) = if removed == 0 || removed == self.excerpt.len() {
+            ("", 1)
+        } else {
+            ("diff", 0)
+        };
+        let code: Vec<&str> = self.excerpt.iter().map(|l| &l[column..]).collect();
+        format!(
+            "{}\n{}",
+            self.location(),
+            fenced(&code.join("\n"), language)
+        )
+    }
+
     /// The location for the screen, where a long path would hide what follows.
     pub fn short_location(&self) -> String {
         self.location_in(&short_path(&self.path))
@@ -172,22 +189,24 @@ pub fn build_prompt(comments: &[Comment], worktree: &str, branch: &str) -> Strin
         if cut > 0 {
             let _ = write!(quoted, "\n... ({cut} more lines)");
         }
-        // The fence must be longer than any run of backticks in the code
-        let longest = quoted
-            .split(|ch| ch != '`')
-            .map(str::len)
-            .max()
-            .unwrap_or(0);
-        let fence = "`".repeat(longest.max(2) + 1);
         let _ = write!(
             out,
-            "\n## {}. {}\n\n{fence}{language}\n{quoted}\n{fence}\n\n{}\n",
+            "\n## {}. {}\n\n{}\n\n{}\n",
             i + 1,
             c.location(),
+            fenced(&quoted, language),
             c.text
         );
     }
     out
+}
+
+/// A Markdown code block.
+fn fenced(code: &str, language: &str) -> String {
+    // The fence must be longer than any run of backticks in the code
+    let runs = code.split(|ch| ch != '`').map(str::len);
+    let fence = "`".repeat(runs.max().unwrap_or(0).max(2) + 1);
+    format!("{fence}{language}\n{code}\n{fence}")
 }
 
 // ── Storage ──────────────────────────────────────────────────────────────────

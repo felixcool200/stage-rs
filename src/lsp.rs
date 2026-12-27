@@ -1,10 +1,11 @@
-//! Go to definition, answered by the language's own server. This is the small
-//! part of the Language Server Protocol that takes; stage-rs never edits, so
-//! it needs nothing else.
+//! Go to definition and references, answered by the language's own server. This
+//! is the small part of the Language Server Protocol that takes; stage-rs never
+//! edits, so it needs little else.
 
+use crate::git;
 use color_eyre::eyre::{bail, eyre, Result, WrapErr};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -49,6 +50,10 @@ const SERVERS: &[Server] = &[
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 /// A server that doesn't tell when it has read the project gets this long.
 const LOADING: Duration = Duration::from_secs(10);
+/// How long to wait before asking again, or checking for a newer question.
+const PAUSE: Duration = Duration::from_millis(100);
+/// clangd parses files side by side, but each takes memory while it is open.
+const FILES_AT_ONCE: usize = 4;
 /// Error code: the project changed while the server was looking.
 const CONTENT_MODIFIED: i64 = -32801;
 
@@ -106,19 +111,37 @@ pub fn names(line: &str) -> Vec<Name> {
 
 // ── Asking without blocking the screen ───────────────────────────────────────
 
+/// What to find out about a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lookup {
+    Definition,
+    References,
+}
+
 pub struct Question {
+    pub lookup: Lookup,
     pub file: PathBuf,
     pub text: String,
     /// 0-based
     pub line: usize,
     /// The line up to the name
     pub before: String,
+    pub name: String,
     /// The project's files, to tell the server which ones have changed
     pub files: Vec<PathBuf>,
 }
 
-/// File and line of a definition, or None if there isn't one.
-pub type Answer = Result<Option<(PathBuf, usize)>>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Location {
+    pub file: PathBuf,
+    /// Counted from 1
+    pub line: usize,
+    /// The function or type around a use, such as "impl App › update", or empty
+    pub scope: String,
+}
+
+/// What was found, or why the server couldn't tell.
+pub type Answer = Result<Vec<Location>, String>;
 
 /// The language servers of a worktree. Each starts with the first question to
 /// it, and runs until stage-rs exits.
@@ -158,11 +181,12 @@ impl Lsp {
         }
         let (sender, questions) = channel();
         let (root, answers) = (self.root.clone(), self.sender.clone());
-        std::thread::spawn(move || serve(server, &root, question, &questions, &answers));
+        std::thread::spawn(move || serve(server, &root, question, questions, &answers));
         self.servers.insert(server.command, sender);
     }
 
-    /// The answer to the last question, if it arrives in time.
+    /// The answer to the last question, if it arrives in time. After a list of
+    /// uses come more answers, which add the scopes.
     pub fn answer(&self, wait: Duration) -> Option<Answer> {
         loop {
             let (id, answer) = self.answers.recv_timeout(wait).ok()?;
@@ -177,36 +201,27 @@ impl Lsp {
 fn serve(
     server: &Server,
     root: &Path,
-    (mut id, mut question): (u64, Question),
-    questions: &Receiver<(u64, Question)>,
+    first: (u64, Question),
+    questions: Receiver<(u64, Question)>,
     answers: &Sender<(u64, Answer)>,
 ) {
-    let mut client = Client::start(server, root, &question.files);
-    loop {
-        let answer = match &mut client {
-            Ok(client) => loop {
-                match client.definition(&question) {
-                    // Nothing yet. Meanwhile, the user may have asked for another name
-                    Ok(None) if client.is_loading() => {
-                        std::thread::sleep(Duration::from_millis(200));
-                        if let Some(newer) = questions.try_iter().last() {
-                            (id, question) = newer;
-                        }
-                    }
-                    answer => break answer,
-                }
-            },
-            Err(e) => Err(eyre!("{e}")),
-        };
-        let failed = answer.is_err();
+    let send = |id, answer| {
         let _ = answers.send((id, answer));
-        if failed {
-            return;
+    };
+    let mut client = match Client::start(server, root, &first.1.files, questions) {
+        Ok(client) => client,
+        Err(e) => return send(first.0, Err(e.to_string())),
+    };
+    let mut next = Some(first);
+    while let Some((id, question)) = next {
+        if let Err(e) = client.answer(&question, &|answer| send(id, answer)) {
+            // It can't answer a question that arrived meanwhile either
+            client.has_newer_question();
+            let id = client.newer.take().map_or(id, |(id, _)| id);
+            return send(id, Err(e.to_string()));
         }
-        match questions.recv() {
-            Ok(next) => (id, question) = next,
-            Err(_) => return,
-        }
+        let newer = client.newer.take();
+        next = newer.or_else(|| client.questions.recv().ok());
     }
 }
 
@@ -217,12 +232,17 @@ struct Client {
     process: Child,
     stdin: ChildStdin,
     messages: Receiver<Value>,
+    questions: Receiver<(u64, Question)>,
+    /// A question that arrived while another one was being answered
+    newer: Option<(u64, Question)>,
     last_id: u64,
     started: Instant,
     /// Whether it has read the project. Only rust-analyzer tells.
     ready: Option<bool>,
     /// The files it knows, and when they were last changed
     seen: HashMap<PathBuf, SystemTime>,
+    /// The files that were opened, so that it has certainly read them
+    read: HashSet<PathBuf>,
 }
 
 impl Drop for Client {
@@ -233,7 +253,12 @@ impl Drop for Client {
 }
 
 impl Client {
-    fn start(server: &Server, root: &Path, files: &[PathBuf]) -> Result<Self> {
+    fn start(
+        server: &Server,
+        root: &Path,
+        files: &[PathBuf],
+        questions: Receiver<(u64, Question)>,
+    ) -> Result<Self> {
         let name = server.command;
         let seen = change_times(files);
         let mut process = Command::new(name)
@@ -265,73 +290,203 @@ impl Client {
             process,
             stdin,
             messages,
+            questions,
+            newer: None,
             last_id: 0,
             started: Instant::now(),
             ready: None,
             seen,
+            read: HashSet::new(),
         };
         let root = to_uri(root);
-        client.request(
+        let request = client.request(
             "initialize",
             json!({
                 "processId": std::process::id(),
                 "rootUri": root,
                 "workspaceFolders": [{ "uri": root, "name": "stage-rs" }],
-                "capabilities": { "experimental": { "serverStatusNotification": true } },
+                "capabilities": {
+                    "experimental": { "serverStatusNotification": true },
+                    "textDocument": {
+                        "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
+                    },
+                },
                 // rust-analyzer would build the project to look for errors
                 "initializationOptions": { "checkOnSave": false },
             }),
         )?;
+        if client.reply(request, ANSWER_TIMEOUT)?.is_none() {
+            bail!("{name} does not answer");
+        }
         client.notify("initialized", json!({}))?;
         Ok(client)
     }
 
-    fn definition(&mut self, question: &Question) -> Answer {
+    /// Answer a question. An error here means that the server is gone.
+    fn answer(&mut self, question: &Question, send: &dyn Fn(Answer)) -> Result<()> {
         self.tell_changes(&question.files)?;
-        self.open(&question.file, &question.text)?;
-        let mut answer = self.definition_in_open_file(question)?;
-        // clangd remembers where things were, until it has read that file again
-        if let (Some((file, _)), "clangd") = (&answer, self.name) {
-            if let (true, Ok(text)) = (*file != question.file, std::fs::read_to_string(file)) {
-                let file = file.clone();
-                self.open(&file, &text)?;
-                let symbols = json!({ "textDocument": { "uri": to_uri(&file) } });
-                self.request("textDocument/documentSymbol", symbols)?;
-                answer = self.definition_in_open_file(question)?;
-                self.close(&file)?;
-            }
-        }
-        self.close(&question.file)?;
-        Ok(answer)
-    }
-
-    fn definition_in_open_file(&mut self, question: &Question) -> Answer {
-        let position = json!({
-            "textDocument": { "uri": to_uri(&question.file) },
-            "position": {
-                "line": question.line,
-                "character": question.before.encode_utf16().count(),
-            },
-        });
+        let started = Instant::now();
         loop {
-            let reply = self.request("textDocument/definition", position.clone())?;
+            let reply = self.look_up(question)?;
             let error = &reply["error"];
-            if error["code"] == CONTENT_MODIFIED {
-                continue;
+            let mut found = locations(&reply["result"]);
+            let is_references = question.lookup == Lookup::References;
+            if is_references && self.name == "clangd" {
+                let has_time = started.elapsed() < ANSWER_TIMEOUT;
+                if has_time && self.read_mentions(&question.name, &found)? {
+                    continue;
+                }
+                self.drop_old_uses(&question.name, &mut found);
             }
-            if !error.is_null() && !self.is_loading() {
-                bail!("{}: {}", self.name, error["message"]);
+            let wait = if error["code"] == CONTENT_MODIFIED {
+                true
+            } else if found.is_empty() {
+                // Nothing means little while the server still reads the project
+                self.is_loading()
+            } else {
+                // rust-analyzer tells what it has found so far
+                is_references && self.ready == Some(false)
+            };
+            if !wait || self.has_newer_question() {
+                if let Some(message) = error["message"].as_str() {
+                    send(Err(format!("{}: {message}", self.name)));
+                    return Ok(());
+                }
+                send(Ok(found.clone()));
+                return match question.lookup {
+                    Lookup::Definition => Ok(()),
+                    Lookup::References => self.find_scopes(&found, send),
+                };
             }
-            return Ok(first_location(&reply["result"]));
+            std::thread::sleep(PAUSE);
         }
     }
 
-    /// No answer means nothing while the server still reads the project.
+    /// Ask the server once. Gives up when the user asks for something else: all
+    /// uses of a name like `String` can take minutes to find.
+    fn look_up(&mut self, question: &Question) -> Result<Value> {
+        self.open(&question.file, &question.text)?;
+        let method = match question.lookup {
+            Lookup::Definition => "textDocument/definition",
+            Lookup::References => "textDocument/references",
+        };
+        let request = self.request(
+            method,
+            json!({
+                "textDocument": { "uri": to_uri(&question.file) },
+                "position": {
+                    "line": question.line,
+                    "character": question.before.encode_utf16().count(),
+                },
+                "context": { "includeDeclaration": false },
+            }),
+        )?;
+        let asked = Instant::now();
+        let reply = loop {
+            if let Some(reply) = self.reply(request, PAUSE)? {
+                break reply;
+            }
+            if asked.elapsed() > ANSWER_TIMEOUT || self.has_newer_question() {
+                self.notify("$/cancelRequest", json!({ "id": request }))?;
+                break json!({ "error": { "message": "this takes too long to find" } });
+            }
+        };
+        self.close(&question.file)?;
+        Ok(reply)
+    }
+
+    /// Tell which functions the uses in the project are in, file by file. The
+    /// list is shown before this, since clangd has to parse each file.
+    fn find_scopes(&mut self, found: &[Location], send: &dyn Fn(Answer)) -> Result<()> {
+        let mut files: Vec<&PathBuf> = found.iter().map(|at| &at.file).collect();
+        files.retain(|file| self.seen.contains_key(*file));
+        files.sort();
+        files.dedup();
+        self.read_symbols(&files, &mut |file, symbols| {
+            let uses = found.iter().filter(|at| at.file == *file);
+            let uses = uses.map(|at| Location {
+                scope: scope(symbols, at.line),
+                ..at.clone()
+            });
+            send(Ok(uses.collect()));
+        })?;
+        Ok(())
+    }
+
+    /// Open files and ask for their functions and types, a few at a time. False
+    /// if it stopped early, for a newer question or because it took too long.
+    fn read_symbols(
+        &mut self,
+        files: &[&PathBuf],
+        done: &mut dyn FnMut(&PathBuf, &Value),
+    ) -> Result<bool> {
+        let mut files = files.iter();
+        let mut asked = HashMap::new();
+        let started = Instant::now();
+        loop {
+            while asked.len() < FILES_AT_ONCE {
+                let Some(file) = files.next() else { break };
+                if let Ok(text) = git::read_text(file) {
+                    self.open(file, &text)?;
+                    let document = json!({ "textDocument": { "uri": to_uri(file) } });
+                    let request = self.request("textDocument/documentSymbol", document)?;
+                    asked.insert(request, *file);
+                }
+            }
+            if asked.is_empty() {
+                return Ok(true);
+            }
+            if started.elapsed() > ANSWER_TIMEOUT || self.has_newer_question() {
+                asked.values().try_for_each(|file| self.close(file))?;
+                return Ok(false);
+            }
+            let reply = self.next_reply(PAUSE)?.unwrap_or_default();
+            if let Some(file) = reply["id"].as_u64().and_then(|id| asked.remove(&id)) {
+                self.close(file)?;
+                self.read.insert(file.clone());
+                done(file, &reply["result"]);
+            }
+        }
+    }
+
+    fn has_newer_question(&mut self) -> bool {
+        if let Some(newest) = self.questions.try_iter().last() {
+            self.newer = Some(newest);
+        }
+        self.newer.is_some()
+    }
+
     fn is_loading(&self) -> bool {
         match self.ready {
             Some(ready) => !ready,
             None => self.started.elapsed() < LOADING,
         }
+    }
+
+    /// clangd only knows the uses in files it has read, and it reads the project
+    /// when the computer has nothing else to do. So let it read the files that
+    /// mention the name but have no use in the answer. True if there were any.
+    fn read_mentions(&mut self, name: &str, found: &[Location]) -> Result<bool> {
+        let mut files: Vec<PathBuf> = self.seen.keys().cloned().collect();
+        files.retain(|file| {
+            server_name(file) == Some("clangd")
+                && !self.read.contains(file)
+                && !found.iter().any(|at| at.file == *file)
+                && mentions(file, name)
+        });
+        // Only some, since it may have found the uses in the others by then
+        let files: Vec<&PathBuf> = files.iter().take(2 * FILES_AT_ONCE).collect();
+        Ok(!files.is_empty() && self.read_symbols(&files, &mut |_, _| {})?)
+    }
+
+    /// clangd still tells the old uses in a changed file if there are none left,
+    /// or if the file is gone.
+    fn drop_old_uses(&self, name: &str, found: &mut Vec<Location>) {
+        let mut files: Vec<PathBuf> = found.iter().map(|at| at.file.clone()).collect();
+        files.sort();
+        files.dedup();
+        files.retain(|f| (self.read.contains(f) || !f.exists()) && !mentions(f, name));
+        found.retain(|at| !files.contains(&at.file));
     }
 
     fn open(&mut self, file: &Path, text: &str) -> Result<()> {
@@ -352,13 +507,25 @@ impl Client {
         const CHANGED: u8 = 2;
         const DELETED: u8 = 3;
         let now = change_times(files);
-        let mut changes = Vec::new();
-        for (file, time) in &now {
-            match self.seen.get(file) {
-                Some(seen) if seen == time => {}
-                Some(_) => changes.push(json!({ "uri": to_uri(file), "type": CHANGED })),
-                None => changes.push(json!({ "uri": to_uri(file), "type": CREATED })),
+        let is_changed = |(file, time): &(&PathBuf, _)| self.seen.get(*file) != Some(*time);
+        let changed: Vec<&PathBuf> = now.iter().filter(is_changed).map(|(f, _)| f).collect();
+        if self.name == "clangd" {
+            // It remembers what was in a file until the file is opened again
+            let mut sources = changed.clone();
+            sources.retain(|file| server_name(file) == Some("clangd"));
+            let mut read = Vec::new();
+            if !self.read_symbols(&sources, &mut |file, _| read.push(file.clone()))? {
+                // Go on with the others at the next question
+                self.seen
+                    .extend(read.into_iter().map(|f| (f.clone(), now[&f])));
+                return Ok(());
             }
+        }
+        let mut changes = Vec::new();
+        for file in changed {
+            let is_known = self.seen.contains_key(file);
+            let change = if is_known { CHANGED } else { CREATED };
+            changes.push(json!({ "uri": to_uri(file), "type": change }));
         }
         for file in self.seen.keys().filter(|file| !now.contains_key(*file)) {
             changes.push(json!({ "uri": to_uri(file), "type": DELETED }));
@@ -367,25 +534,50 @@ impl Client {
         if changes.is_empty() {
             return Ok(());
         }
+        let same_files = changes.iter().all(|c| c["type"] == CHANGED);
         let changes = json!({ "changes": changes });
-        self.notify("workspace/didChangeWatchedFiles", changes)
+        self.notify("workspace/didChangeWatchedFiles", changes)?;
+        if !same_files && self.name == "pyright-langserver" {
+            // It looks for new files a moment later (0.3 s when measured)
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        Ok(())
     }
 
     fn notify(&mut self, method: &str, params: Value) -> Result<()> {
         self.send(json!({ "jsonrpc": "2.0", "method": method, "params": params }))
     }
 
-    /// Send a request and wait for its reply, which holds a result or an error.
-    fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+    /// Send a request, and return its ID.
+    fn request(&mut self, method: &str, params: Value) -> Result<u64> {
         self.last_id += 1;
         let id = self.last_id;
         self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
-        let deadline = Instant::now() + ANSWER_TIMEOUT;
+        Ok(id)
+    }
+
+    /// The reply to a request, which holds a result or an error. None if it
+    /// doesn't arrive in time.
+    fn reply(&mut self, request: u64, wait: Duration) -> Result<Option<Value>> {
+        let deadline = Instant::now() + wait;
+        while let Some(reply) =
+            self.next_reply(deadline.saturating_duration_since(Instant::now()))?
+        {
+            if reply["id"] == request {
+                return Ok(Some(reply));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The next reply to any request, if one arrives in time.
+    fn next_reply(&mut self, wait: Duration) -> Result<Option<Value>> {
+        let deadline = Instant::now() + wait;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let message = match self.messages.recv_timeout(left) {
                 Ok(message) => message,
-                Err(RecvTimeoutError::Timeout) => bail!("{} does not answer", self.name),
+                Err(RecvTimeoutError::Timeout) => return Ok(None),
                 Err(RecvTimeoutError::Disconnected) => {
                     bail!("{0} stopped (does `{0}` work in a terminal?)", self.name)
                 }
@@ -393,9 +585,7 @@ impl Client {
             if message["method"] == "experimental/serverStatus" {
                 self.ready = message["params"]["quiescent"].as_bool();
             } else if message["method"].is_null() {
-                if message["id"] == id {
-                    return Ok(message);
-                }
+                return Ok(Some(message));
             } else if !message["id"].is_null() {
                 // A question from the server. It may wait for an answer
                 self.send(json!({ "jsonrpc": "2.0", "id": message["id"], "result": null }))?;
@@ -432,12 +622,56 @@ fn read_message(input: &mut impl BufRead) -> Option<Value> {
     serde_json::from_slice(&body).ok()
 }
 
-/// Servers answer with a location, or a list of them.
-// shortcut: takes the first of several, show a list if that is often the wrong one
-fn first_location(result: &Value) -> Option<(PathBuf, usize)> {
-    let location = result.get(0).unwrap_or(result);
-    let line = location["range"]["start"]["line"].as_u64()?;
-    Some((from_uri(location["uri"].as_str()?)?, line as usize + 1))
+/// Servers answer with a location, a list of them, or null.
+fn locations(result: &Value) -> Vec<Location> {
+    let location = |value: &Value| {
+        let line = value["range"]["start"]["line"].as_u64()?;
+        Some(Location {
+            file: from_uri(value["uri"].as_str()?)?,
+            line: line as usize + 1,
+            scope: String::new(),
+        })
+    };
+    match result {
+        Value::Array(list) => list.iter().filter_map(location).collect(),
+        one => location(one).into_iter().collect(),
+    }
+}
+
+fn mentions(file: &Path, name: &str) -> bool {
+    let is_other = |c: char| !c.is_alphanumeric() && c != '_';
+    git::read_text(file).is_ok_and(|text| text.split(is_other).any(|word| word == name))
+}
+
+/// The functions and types around a line, outermost first. A constant counts if
+/// the line is inside it, such as in a table, but a function's variables don't.
+fn scope(symbols: &Value, line: usize) -> String {
+    const FUNCTIONS: [u64; 3] = [6, 9, 12];
+    // Module, namespace, class, enum, interface, struct, and an impl in Rust
+    const TYPES: [u64; 7] = [2, 3, 5, 10, 11, 23, 19];
+    let mut names = Vec::new();
+    let mut in_function = false;
+    let mut level = symbols;
+    loop {
+        let is_around = |symbol: &&Value| {
+            let edge = |edge: &str| symbol["range"][edge]["line"].as_u64();
+            let (Some(start), Some(end)) = (edge("start"), edge("end")) else {
+                return false;
+            };
+            let kind = symbol["kind"].as_u64().unwrap_or_default();
+            let (start, end) = (start as usize + 1, end as usize + 1);
+            let counts = FUNCTIONS.contains(&kind) || TYPES.contains(&kind);
+            (start..=end).contains(&line) && (counts || !in_function && start < line)
+        };
+        let Some(symbol) = level.as_array().and_then(|l| l.iter().find(is_around)) else {
+            return names.join(" › ");
+        };
+        names.extend(symbol["name"].as_str());
+        in_function = symbol["kind"]
+            .as_u64()
+            .is_some_and(|k| FUNCTIONS.contains(&k));
+        level = &symbol["children"];
+    }
 }
 
 fn change_times(files: &[PathBuf]) -> HashMap<PathBuf, SystemTime> {
@@ -498,55 +732,172 @@ mod tests {
         assert_eq!(from_uri("untitled:x"), None);
     }
 
-    fn ask(server: &Server, root: &Path) -> Answer {
-        let question = Question {
+    const ANSWER: &str = r#"
+        say() { printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"; }
+        while read -r header; do
+            size=${header#*: }
+            read -r blank
+            body=$(head -c "${size%?}")
+            printf '%s\n' "$body" >> sent
+            case $body in
+                *'"id":'*'"method":'*) n=$((n + 1)) ;;
+                *) continue ;;
+            esac
+            case $n in
+            1)  say '{"id":"q","method":"workspace/configuration"}'
+                say '{"method":"window/logMessage","params":{}}'
+                say '{"id":1,"result":{}}' ;;
+            2)  say '{"id":2,"error":{"code":-32801,"message":"content modified"}}' ;;
+            3)  # Incomplete, since the project is still being read
+                say '{"method":"experimental/serverStatus","params":{"quiescent":false}}'
+                say '{"id":3,"result":[{"uri":"file:///x%20y.rs","range":{"start":{"line":4}}}]}' ;;
+            4)  say '{"method":"experimental/serverStatus","params":{"quiescent":true}}'
+                say '{"id":4,"result":[{"uri":"file:///x%20y.rs","range":{"start":{"line":4}}},
+                    {"uri":"file://'"$PWD"'/a.rs","range":{"start":{"line":2}}}]}' ;;
+            5)  say '{"id":5,"result":[{"name":"f","kind":12,
+                    "range":{"start":{"line":2},"end":{"line":3}}}]}' ;;
+            6)  say '{"id":6,"result":{"uri":"file:///z.rs","range":{"start":{"line":0}}}}' ;;
+            esac
+        done"#;
+    /// Answers one request after the other, and keeps what it receives.
+    const FAKE: Server = Server {
+        command: "sh",
+        args: &["-c", ANSWER],
+        languages: &[],
+    };
+
+    fn location(file: &Path, line: usize, scope: &str) -> Location {
+        Location {
+            file: file.into(),
+            line,
+            scope: scope.into(),
+        }
+    }
+
+    fn question(lookup: Lookup, root: &Path) -> Question {
+        Question {
+            lookup,
             file: root.join("a.rs"),
             text: "å(b)".into(),
             line: 0,
             before: "å🦀(".into(),
-            files: Vec::new(),
-        };
-        // Without a sender, the server stops after this question
-        let questions = channel().1;
-        let (sender, answers) = channel();
-        serve(server, root, (7, question), &questions, &sender);
-        let (id, answer) = answers.recv().unwrap();
-        assert_eq!(id, 7);
-        answer
+            name: "b".into(),
+            files: vec![root.join("a.rs")],
+        }
     }
 
-    /// The replies are written up front, since the IDs are known.
     #[test]
     fn test_ask_a_server() {
-        const REPLIES: &str = r#"
-            say() { printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"; }
-            say '{"id":1,"result":{}}'
-            say '{"id":"q","method":"workspace/configuration"}'
-            say '{"method":"window/logMessage","params":{}}'
-            say '{"id":2,"error":{"code":-32801,"message":"content modified"}}'
-            say '{"id":3,"result":[{"uri":"file:///x%20y.rs","range":{"start":{"line":4}}}]}'
-            cat > sent"#;
-        const FAKE: Server = Server {
-            command: "sh",
-            args: &["-c", REPLIES],
-            languages: &[],
-        };
         let root = tempfile::TempDir::new().unwrap();
-        let answer = ask(&FAKE, root.path()).unwrap();
-        assert_eq!(answer, Some(("/x y.rs".into(), 5)));
+        let file = root.path().join("a.rs");
+        std::fs::write(&file, "").unwrap();
+        let (ask, questions) = channel();
+        let (sender, answers) = channel();
+        std::thread::scope(|threads| {
+            let first = (1, question(Lookup::References, root.path()));
+            threads.spawn(|| serve(&FAKE, root.path(), first, questions, &sender));
+
+            // First the uses, then the scopes of those in the project
+            let library = location(Path::new("/x y.rs"), 5, "");
+            let found = vec![library, location(&file, 3, "")];
+            assert_eq!(answers.recv().unwrap(), (1, Ok(found)));
+            let scopes = vec![location(&file, 3, "f")];
+            assert_eq!(answers.recv().unwrap(), (1, Ok(scopes)));
+
+            // The agent changes a file before the next question
+            let later = SystemTime::now() + Duration::from_secs(5);
+            let changed = std::fs::File::options().append(true).open(&file).unwrap();
+            changed.set_modified(later).unwrap();
+            ask.send((2, question(Lookup::Definition, root.path())))
+                .unwrap();
+            let definition = vec![location(Path::new("/z.rs"), 1, "")];
+            assert_eq!(answers.recv().unwrap(), (2, Ok(definition)));
+            drop(ask);
+        });
+
+        let sent = std::fs::read_to_string(root.path().join("sent")).unwrap();
+        let sent = |method: &str| -> Vec<Value> {
+            let messages = sent
+                .lines()
+                .map(|l| serde_json::from_str::<Value>(l).unwrap());
+            let messages = messages.filter(|m| m["method"] == method);
+            messages.map(|mut m| m["params"].take()).collect()
+        };
+        let asked = &sent("textDocument/references")[0];
+        // Counted in UTF-16: the crab takes two
+        assert_eq!(asked["position"], json!({ "line": 0, "character": 4 }));
+        assert_eq!(asked["context"], json!({ "includeDeclaration": false }));
+        assert_eq!(sent("textDocument/definition").len(), 1);
+        let changes = json!({ "changes": [{ "uri": to_uri(&file), "type": 2 }] });
+        assert_eq!(sent("workspace/didChangeWatchedFiles"), [changes]);
+    }
+
+    /// clangd reads the project too late, and remembers uses for too long.
+    #[test]
+    fn test_uses_are_complete_and_not_old() {
+        let root = tempfile::TempDir::new().unwrap();
+        let file = |name: &str, text: &str| {
+            let file = root.path().join(name);
+            std::fs::write(&file, text).unwrap();
+            file
+        };
+        let found = file("found.cpp", "f();");
+        let missed = file("missed.cpp", "x = f(1);");
+        let files = [
+            found.clone(),
+            missed.clone(),
+            file("other.cpp", "f2(); my_f();"),
+            file("notes.txt", "f"),
+        ];
+        let mut client = Client::start(&FAKE, root.path(), &files, channel().1).unwrap();
+        let mut uses = vec![location(&found, 1, "")];
+        assert!(client.read_mentions("f", &uses).unwrap());
+        assert_eq!(client.read, HashSet::from([missed.clone()]));
+        assert!(!client.read_mentions("f", &uses).unwrap());
+
+        uses.push(location(&missed, 1, ""));
+        client.drop_old_uses("f", &mut uses);
+        assert_eq!(uses.len(), 2);
+        file("missed.cpp", "x = 1;");
+        uses.push(location(&root.path().join("deleted.cpp"), 1, ""));
+        client.drop_old_uses("f", &mut uses);
+        assert_eq!(uses, [location(&found, 1, "")]);
+    }
+
+    #[test]
+    fn test_scope() {
+        let symbol = |name: &str, kind: u64, lines: [usize; 2], children: Value| {
+            let [start, end] = lines.map(|line| json!({ "line": line - 1 }));
+            let range = json!({ "start": start, "end": end });
+            json!({ "name": name, "kind": kind, "range": range, "children": children })
+        };
+        let local = symbol("local", 13, [5, 7], json!([]));
+        let method = symbol("run", 6, [4, 8], json!([local]));
+        let symbols = json!([
+            symbol("TABLE", 14, [1, 3], json!([])),
+            symbol("K", 5, [4, 9], json!([method])),
+        ]);
+        let scopes = [1, 2, 4, 6, 9, 10].map(|line| scope(&symbols, line));
+        assert_eq!(scopes, ["", "TABLE", "K › run", "K › run", "K", ""]);
+        assert_eq!(scope(&Value::Null, 1), "");
     }
 
     #[test]
     fn test_server_that_is_missing_or_stops() {
         let root = tempfile::TempDir::new().unwrap();
-        let server = |command| Server {
-            command,
-            args: &[],
-            languages: &[],
+        let error = |command| {
+            let server = Server {
+                command,
+                args: &[],
+                languages: &[],
+            };
+            let first = (1, question(Lookup::Definition, root.path()));
+            let (sender, answers) = channel();
+            serve(&server, root.path(), first, channel().1, &sender);
+            answers.recv().unwrap().1.unwrap_err()
         };
-        let missing = ask(&server("no-such-server"), root.path()).unwrap_err();
-        assert_eq!(missing.to_string(), "no-such-server is not installed");
-        let stops = ask(&server("true"), root.path()).unwrap_err().to_string();
-        assert!(stops.starts_with("true stopped"), "{stops}");
+        assert_eq!(error("no-such-server"), "no-such-server is not installed");
+        let message = error("true");
+        assert!(message.starts_with("true stopped"), "{message}");
     }
 }

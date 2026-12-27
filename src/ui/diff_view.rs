@@ -207,7 +207,7 @@ pub fn render_right(app: &App, frame: &mut Frame, area: Rect) {
 
 /// Put a letter on each name of the cursor line, to choose one with.
 fn label_names(app: &App, ds: &DiffState, frame: &mut Frame, panel: Rect) {
-    let Some(names) = &app.names else {
+    let Some((_, names)) = &app.names else {
         return;
     };
     let row = ds.selection.cursor;

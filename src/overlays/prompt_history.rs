@@ -1,12 +1,12 @@
 use crate::keymap::{self, InputContext};
 use crate::review::{count_label, SavedPrompt, Store};
 use crate::theme::Theme;
-use crate::ui::centered_rect;
+use crate::ui::{centered_rect, render_list};
 use color_eyre::Result;
 use ratatui::layout::{Constraint, Layout};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 use std::path::Path;
 
@@ -101,14 +101,7 @@ pub fn render(state: &PromptHistoryState, theme: &Theme, frame: &mut Frame) {
             ]))
         })
         .collect();
-    let list = List::new(items).block(block).highlight_style(
-        Style::default()
-            .bg(theme.selection_bg)
-            .add_modifier(Modifier::BOLD),
-    );
-    let mut list_state = ListState::default();
-    list_state.select(Some(state.selected));
-    frame.render_stateful_widget(list, list_area, &mut list_state);
+    render_list(items, block, state.selected, theme, frame, list_area);
 
     if let Some(entry) = state.selected_entry() {
         let text = entry.prompt.replace('\t', "    ");

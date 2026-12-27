@@ -5,9 +5,10 @@ mod popup;
 mod status_bar;
 
 use crate::app::{App, DiffState};
+use crate::theme::Theme;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Style;
-use ratatui::widgets::{Block, Clear};
+use ratatui::style::{Modifier, Style};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState};
 use ratatui::Frame;
 
 /// Centred popup rect, sized as a percentage of the parent area.
@@ -28,6 +29,25 @@ pub(crate) fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect 
     .areas(v_center);
 
     h_center
+}
+
+/// Draw the list of a popup, scrolled to the selected row.
+pub(crate) fn render_list(
+    items: Vec<ListItem>,
+    block: Block,
+    selected: usize,
+    theme: &Theme,
+    frame: &mut Frame,
+    area: Rect,
+) {
+    let selected_style = Style::default()
+        .bg(theme.selection_bg)
+        .add_modifier(Modifier::BOLD);
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(selected_style);
+    let mut state = ListState::default().with_selected(Some(selected));
+    frame.render_stateful_widget(list, area, &mut state);
 }
 
 pub fn render(app: &App, frame: &mut Frame) {

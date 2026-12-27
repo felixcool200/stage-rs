@@ -1,4 +1,7 @@
-use color_eyre::{eyre::eyre, Result};
+use color_eyre::{
+    eyre::{ensure, eyre},
+    Result,
+};
 use git2::{Oid, Repository, Tree};
 use similar::{Algorithm, ChangeTag, TextDiff};
 use std::path::Path;
@@ -113,7 +116,7 @@ pub fn get_diff_content(
                     .to_string_lossy()
                     .into_owned()
             } else if full_path.exists() {
-                std::fs::read_to_string(&full_path)?
+                read_text(&full_path)?
             } else {
                 String::new()
             };
@@ -163,6 +166,14 @@ fn get_tree_content(repo: &Repository, tree: &Tree, path: &str) -> Result<String
         .find_blob(entry.id())
         .map_err(|e| eyre!("not a blob: {e}"))?;
     Ok(String::from_utf8_lossy(blob.content()).to_string())
+}
+
+/// Read a file on disk. Older code isn't always UTF-8: other bytes become "�".
+pub fn read_text(file: &Path) -> Result<String> {
+    let bytes = std::fs::read(file)?;
+    // Git also takes a zero byte to mean that a file is binary
+    ensure!(!bytes.contains(&0), "binary file");
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Where a line (counted from 0) is after the file changed. For a line that is

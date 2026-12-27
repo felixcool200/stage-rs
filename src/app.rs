@@ -3,10 +3,11 @@ use crate::git::{
     self, BlameLine, DiffLine, DiffSource, FileEntry, FileStatus, GitRepo, Hunk, LogEntry,
 };
 use crate::keymap::InputContext;
-use crate::lsp::{self, Lsp, Name, Question};
+use crate::lsp::{self, Location, Lookup, Lsp, Name, Question};
 use crate::overlays::comment_draft::{CommentDraft, DraftAction};
 use crate::overlays::file_picker::{FilePickerState, PickerAction};
 use crate::overlays::prompt_history::{self, PromptHistoryState};
+use crate::overlays::references::{Reference, ReferencesState};
 use crate::review::{self, Comment, SavedPrompt, Store};
 use crate::syntax::Highlighter;
 use crate::theme::Theme;
@@ -68,24 +69,27 @@ pub struct App {
     pub draft: Option<CommentDraft>,
     /// File and line the main loop should open in the editor
     pub pending_editor: Option<(PathBuf, usize)>,
-    /// Names on the selected line, while one is being chosen to look up
-    pub names: Option<Vec<Name>>,
+    /// Names on the cursor line, while one is being chosen to look up
+    pub names: Option<(Lookup, Vec<Name>)>,
     lsp: Lsp,
-    /// The name whose definition a language server is looking for
-    looking_up: Option<String>,
-    /// Where definitions were looked up, to go back to
+    /// The name that a language server is looking for
+    looking_up: Option<(Lookup, String)>,
+    /// Where names were looked up, to go back to
     trail: Vec<Place>,
     clipboard: fn(&str) -> Result<()>,
 }
 
 /// A line to go back to.
 struct Place {
-    path: String,
     /// None if the file wasn't shown from the file list
     entry: Option<FileEntry>,
-    line: usize,
+    /// The file as it was, to find the line again if the agent changes it
+    diff: DiffState,
+    /// The list that a use was chosen from, to go on with the next one
+    list: Option<ReferencesState>,
 }
 
+#[derive(Clone)]
 pub struct DiffState {
     pub file_path: String,
     pub left_lines: Vec<DiffLine>,
@@ -237,6 +241,7 @@ pub enum Overlay {
         selected: usize,
     },
     PromptHistory(PromptHistoryState),
+    References(ReferencesState),
     FilePicker(FilePickerState),
 }
 
@@ -273,6 +278,8 @@ pub enum Message {
     ToggleBlame,
     OpenEditor,
     GoToDefinition,
+    FindReferences,
+    GoToReference,
     // Read-only browsers
     OpenFilePicker,
     OpenGitLog,
@@ -284,6 +291,7 @@ pub enum Message {
     ExtendUp,
     ExtendDown,
     WriteComment,
+    CopyLines,
     OpenCommentList,
     GoToComment,
     EditComment,
@@ -394,7 +402,7 @@ impl App {
     }
 
     pub fn update(&mut self, msg: Message) -> Result<()> {
-        // Don't jump to a definition when the user has gone on with something else
+        // Don't show what was looked up when the user has gone on with something else
         if !matches!(msg, Message::AutoRefresh) && self.looking_up.take().is_some() {
             self.status_message = None;
         }
@@ -431,7 +439,9 @@ impl App {
             // ── Look up ──────────────────────────────────────────────────
             Message::ToggleBlame => self.handle_toggle_blame(),
             Message::OpenEditor => self.handle_open_editor(),
-            Message::GoToDefinition => self.handle_go_to_definition()?,
+            Message::GoToDefinition => self.handle_look_up(Lookup::Definition)?,
+            Message::FindReferences => self.handle_look_up(Lookup::References)?,
+            Message::GoToReference => self.handle_go_to_reference()?,
 
             // ── Read-only browsers ───────────────────────────────────────
             Message::OpenFilePicker => self.handle_open_file_picker(),
@@ -448,6 +458,7 @@ impl App {
             Message::ExtendUp => self.move_cursor(-1, true),
             Message::ExtendDown => self.move_cursor(1, true),
             Message::WriteComment => self.handle_write_comment(),
+            Message::CopyLines => self.handle_copy_lines(),
             Message::OpenCommentList => self.handle_open_comment_list(),
             Message::GoToComment => self.handle_go_to_comment()?,
             Message::EditComment => self.handle_edit_comment(),
@@ -549,8 +560,8 @@ impl App {
         Ok(())
     }
 
-    /// One step back: drop the selected lines, then return from a definition,
-    /// then go to the file list.
+    /// One step back: drop the selected lines, then return from a definition or
+    /// a use, then go to the file list.
     fn handle_back(&mut self) -> Result<()> {
         self.status_message = None;
         if self.is_selecting() {
@@ -559,8 +570,14 @@ impl App {
             let entry = place
                 .entry
                 .and_then(|e| self.find_entry(&e.path, &e.status));
-            self.show_file(&place.path, entry)?;
-            self.go_to_line(place.line, None);
+            self.show_file(&place.diff.file_path, entry)?;
+            if let Some(ds) = &mut self.diff_state {
+                ds.go_to(place.diff.cursor_in(ds));
+            }
+            if let Some(mut list) = place.list {
+                list.update(self.repo.workdir());
+                self.overlay = Overlay::References(list);
+            }
         } else {
             self.active_panel = Panel::FileList;
         }
@@ -662,10 +679,10 @@ impl App {
         self.pending_editor = Some((file, line.unwrap_or(1)));
     }
 
-    // ── Definition handlers ──────────────────────────────────────────────────
+    // ── Language server handlers ─────────────────────────────────────────────
 
     /// Look up the name on the cursor line, or let the user choose one.
-    fn handle_go_to_definition(&mut self) -> Result<()> {
+    fn handle_look_up(&mut self, lookup: Lookup) -> Result<()> {
         let Some(ds) = &self.diff_state else {
             return Ok(());
         };
@@ -677,7 +694,7 @@ impl App {
         // version, or a removed line can differ from that.
         let is_current = |n| file_line(&file, n).as_deref() == Some(line.source());
         let problem = if lsp::server_name(&file).is_none() {
-            Some("Definitions work in Rust, Python, and C/C++ files")
+            Some("Names can be looked up in Rust, Python, and C/C++ files")
         } else if !line.line_no.is_some_and(is_current) {
             Some("This line is not in the file any more, so it can't be looked up")
         } else {
@@ -690,11 +707,11 @@ impl App {
         let mut names = lsp::names(line.source());
         if names.len() > 1 {
             self.status_message = Some("Press the letter of a name (Esc: cancel)".into());
-            self.names = Some(names);
+            self.names = Some((lookup, names));
             return Ok(());
         }
         match names.pop() {
-            Some(name) => self.look_up(name),
+            Some(name) => self.look_up(lookup, name),
             None => {
                 self.status_message = Some("No names on this line".into());
                 Ok(())
@@ -712,14 +729,16 @@ impl App {
             _ => None,
         };
         self.status_message = None;
-        let mut names = self.names.take().unwrap_or_default();
+        let Some((lookup, mut names)) = self.names.take() else {
+            return Ok(());
+        };
         match label.filter(|&i| i < names.len()) {
-            Some(i) => self.look_up(names.swap_remove(i)),
+            Some(i) => self.look_up(lookup, names.swap_remove(i)),
             None => Ok(()),
         }
     }
 
-    fn look_up(&mut self, name: Name) -> Result<()> {
+    fn look_up(&mut self, lookup: Lookup, name: Name) -> Result<()> {
         let Some(ds) = &self.diff_state else {
             return Ok(());
         };
@@ -728,7 +747,9 @@ impl App {
         };
         let root = self.repo.workdir();
         let file = root.join(&ds.file_path);
-        let changed = self.file_entries.iter().map(|e| root.join(&e.path));
+        // Not `file_entries`, which can be a commit's files. New files aren't tracked
+        let changed = self.repo.get_file_statuses().unwrap_or_default();
+        let changed = changed.iter().map(|e| root.join(&e.path));
         let tracked = self.repo.tracked_files().unwrap_or_default();
         self.status_message = Some(format!(
             "Looking up {} (the first time, {} has to read the project)",
@@ -736,9 +757,11 @@ impl App {
             lsp::server_name(&file).unwrap_or_default()
         ));
         self.lsp.ask(Question {
-            text: std::fs::read_to_string(&file)?,
+            lookup,
+            text: git::read_text(&file)?,
             line: line.line_no.unwrap_or(1) - 1,
             before: line.source()[..name.start].to_string(),
+            name: name.word.clone(),
             files: tracked
                 .iter()
                 .map(|f| root.join(f))
@@ -746,42 +769,134 @@ impl App {
                 .collect(),
             file,
         });
-        self.looking_up = Some(name.word);
+        self.looking_up = Some((lookup, name.word));
         // Once the server is running, this is all it needs
-        self.check_definition(Duration::from_millis(200))
+        self.check_lookup(Duration::from_millis(200))
     }
 
-    /// Go to the definition that was asked for, if it has been found.
-    pub fn check_definition(&mut self, wait: Duration) -> Result<()> {
-        if self.looking_up.is_none() {
-            return Ok(());
-        }
-        let Some(answer) = self.lsp.answer(wait) else {
-            return Ok(());
-        };
-        let name = self.looking_up.take().unwrap_or_default();
-        match answer {
-            Ok(Some((file, line))) => self.show_definition(&name, &file, line)?,
-            Ok(None) => self.status_message = Some(format!("No definition of {name} found")),
-            Err(e) => self.status_message = Some(e.to_string()),
+    /// Show what was looked up, if it is found in time.
+    pub fn check_lookup(&mut self, wait: Duration) -> Result<()> {
+        let deadline = Instant::now() + wait;
+        let left = || deadline.saturating_duration_since(Instant::now());
+        while let Some(answer) = self.lsp.answer(left()) {
+            let Some((lookup, name)) = self.looking_up.take() else {
+                self.add_scopes(&answer.unwrap_or_default());
+                continue;
+            };
+            self.status_message = None;
+            match (lookup, answer) {
+                (Lookup::Definition, Ok(found)) => return self.show_definition(&name, &found),
+                (Lookup::References, Ok(found)) => self.show_references(name, &found)?,
+                (_, Err(e)) => {
+                    self.status_message = Some(e);
+                    return Ok(());
+                }
+            }
         }
         Ok(())
     }
 
-    fn show_definition(&mut self, name: &str, file: &Path, line: usize) -> Result<()> {
-        let Some(from) = self.place() else {
-            return Ok(());
+    /// Tell which functions uses are in, also in a list to go back to.
+    fn add_scopes(&mut self, found: &[Location]) {
+        let root = self.repo.workdir();
+        let open = match &mut self.overlay {
+            Overlay::References(list) => Some(list),
+            _ => None,
+        };
+        let lists = self.trail.iter_mut().filter_map(|p| p.list.as_mut());
+        for entry in lists.chain(open).flat_map(|list| &mut list.entries) {
+            let is_entry = |at: &&Location| {
+                at.line == entry.line && at.file.strip_prefix(root) == Ok(Path::new(&entry.path))
+            };
+            if let Some(at) = found.iter().find(is_entry) {
+                if !at.scope.is_empty() {
+                    entry.scope.clone_from(&at.scope);
+                }
+            }
+        }
+    }
+
+    // shortcut: takes the first of several, show them as a list if that is
+    // often the wrong one
+    fn show_definition(&mut self, name: &str, found: &[Location]) -> Result<()> {
+        let message = match found.first() {
+            None => format!("No definition of {name} found"),
+            Some(at) if !self.jump(&at.file, at.line, None)? => {
+                format!("This is the definition of {name}")
+            }
+            Some(_) => return Ok(()),
+        };
+        self.status_message = Some(message);
+        Ok(())
+    }
+
+    /// List the uses in this repository. Libraries use each other's code too,
+    /// but that is not what is being reviewed.
+    fn show_references(&mut self, name: String, found: &[Location]) -> Result<()> {
+        let root = self.repo.workdir().to_path_buf();
+        let mut entries: Vec<Reference> = found
+            .iter()
+            .filter_map(|at| {
+                let path = at.file.strip_prefix(&root).ok()?;
+                let path = path.to_string_lossy().into_owned();
+                Some(Reference {
+                    changed: self.file_entries.iter().any(|e| e.path == path),
+                    path,
+                    line: at.line,
+                    scope: at.scope.clone(),
+                })
+            })
+            .collect();
+        entries.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+        entries.dedup_by(|a, b| a.path == b.path && a.line == b.line);
+        match entries.as_slice() {
+            [] => self.status_message = Some(format!("{name} is not used in this repository")),
+            [only] => {
+                self.jump(&root.join(&only.path), only.line, None)?;
+                self.status_message = Some(format!("This is the only use of {name}"));
+            }
+            _ => {
+                self.overlay = Overlay::References(ReferencesState::new(name, entries, &root));
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_go_to_reference(&mut self) -> Result<()> {
+        // While the list was open, there was no auto-refresh
+        self.handle_refresh()?;
+        if let Overlay::References(mut list) = std::mem::replace(&mut self.overlay, Overlay::None) {
+            list.update(self.repo.workdir());
+            let entry = &list.entries[list.selected];
+            let (file, line) = (self.repo.workdir().join(&entry.path), entry.line);
+            self.jump(&file, line, Some(list))?;
+        }
+        Ok(())
+    }
+
+    /// Go to a line of any file, and remember the way back. False if the cursor
+    /// is there already.
+    fn jump(&mut self, file: &Path, line: usize, list: Option<ReferencesState>) -> Result<bool> {
+        let Some(ds) = &self.diff_state else {
+            return Ok(false);
         };
         // A library's file is outside the repository, and keeps its full path
         let path = file.strip_prefix(self.repo.workdir()).unwrap_or(file);
         let path = path.to_string_lossy().into_owned();
-        if from.path == path && from.line == line {
-            self.status_message = Some(format!("This is the definition of {name}"));
-            return Ok(());
+        let at_cursor = ds.right_lines.get(ds.selection.cursor);
+        let is_there = ds.file_path == path && at_cursor.is_some_and(|l| l.line_no == Some(line));
+        if !is_there || list.is_some() {
+            self.trail.push(Place {
+                entry: self.selected_file_entry().cloned(),
+                diff: ds.clone(),
+                list,
+            });
         }
-        self.trail.push(from);
+        if is_there {
+            return Ok(false);
+        }
         // Prefer the file's changes, unless they are of another version, where
-        // the definition is on another line
+        // the code is on another line
         let text = file_line(file, line);
         let entries = self.file_entries.iter().enumerate();
         let entries = entries
@@ -793,17 +908,7 @@ impl App {
                 break;
             }
         }
-        Ok(())
-    }
-
-    /// The line the cursor is on.
-    fn place(&self) -> Option<Place> {
-        let ds = self.diff_state.as_ref()?;
-        Some(Place {
-            path: ds.file_path.clone(),
-            entry: self.selected_file_entry().cloned(),
-            line: ds.right_lines.get(ds.selection.cursor)?.line_no?,
-        })
+        Ok(true)
     }
 
     /// Go to a line of the file that is shown. False if it isn't there, or
@@ -903,6 +1008,23 @@ impl App {
             .as_ref()
             .and_then(|ds| Comment::on_rows(ds, ds.selection.rows()));
         self.draft = comment.map(CommentDraft::new);
+    }
+
+    /// Copy the selected lines, to ask someone about them.
+    fn handle_copy_lines(&mut self) {
+        let Some(ds) = &self.diff_state else {
+            return;
+        };
+        let Some(lines) = Comment::on_rows(ds, ds.selection.rows()) else {
+            return;
+        };
+        self.status_message = Some(match (self.clipboard)(&lines.snippet()) {
+            Ok(()) => {
+                self.drop_selection();
+                format!("Copied {}", lines.label())
+            }
+            Err(e) => e.to_string(),
+        });
     }
 
     /// Whether typing goes to a text field, or chooses a name, instead of
@@ -1255,6 +1377,7 @@ impl App {
         match &mut self.overlay {
             Overlay::GitLog { selected, .. }
             | Overlay::CommentList { selected }
+            | Overlay::References(ReferencesState { selected, .. })
             | Overlay::PromptHistory(PromptHistoryState { selected, .. }) => {
                 if *selected > 0 {
                     *selected -= 1;
@@ -1283,6 +1406,14 @@ impl App {
             }
             Overlay::CommentList { selected } => {
                 if *selected < self.comments.len().saturating_sub(1) {
+                    *selected += 1;
+                }
+                return Ok(());
+            }
+            Overlay::References(ReferencesState {
+                entries, selected, ..
+            }) => {
+                if *selected < entries.len().saturating_sub(1) {
                     *selected += 1;
                 }
                 return Ok(());
@@ -1451,7 +1582,7 @@ impl App {
 
 /// A line of a file on disk, counted from 1.
 fn file_line(file: &Path, line: usize) -> Option<String> {
-    let text = std::fs::read_to_string(file).ok()?;
+    let text = git::read_text(file).ok()?;
     text.split('\n').nth(line.checked_sub(1)?).map(Into::into)
 }
 
@@ -1509,6 +1640,14 @@ mod tests {
     }
 
     // ── Overlay ──
+
+    fn location(file: &Path, line: usize) -> Location {
+        Location {
+            file: file.into(),
+            line,
+            scope: String::new(),
+        }
+    }
 
     #[test]
     fn test_overlay_is_active() {
@@ -2199,6 +2338,56 @@ mod tests {
     }
 
     #[test]
+    fn test_copy_lines_to_ask_someone() {
+        let tr = TestRepo::with_initial_commit();
+        tr.add_and_commit("a.rs", "one\ntwo\n", "add a");
+        tr.write_file("a.rs", "one\n\tTWO\nthree\n");
+        let data = tempfile::TempDir::new().unwrap();
+        let mut app = review_app(&tr.path_str(), &data);
+        let copied = |app: &mut App, messages: &[Message]| {
+            update_all(app, messages);
+            app.update(Message::CopyLines).unwrap();
+            COPIED.take()
+        };
+
+        // Rows: one, -two, +TWO, +three
+        use Message::*;
+        update_all(&mut app, &[SwitchPanel, MoveDown, MoveDown]);
+        let new = copied(&mut app, &[ExtendUp]);
+        assert_eq!(new, "a.rs:2-3\n```\n\tTWO\nthree\n```");
+        assert!(!app.is_selecting());
+        let message = app.status_message.as_deref();
+        assert_eq!(message, Some("Copied a.rs:2-3 (2 lines)"));
+
+        // Next to other code, removed code has to be marked
+        let old = copied(&mut app, &[MoveUp]);
+        assert_eq!(old, "a.rs (removed, old line 2)\n```\ntwo\n```");
+        let both = copied(&mut app, &[ExtendDown]);
+        assert_eq!(both, "a.rs:2\n```diff\n-two\n+\tTWO\n```");
+
+        app.clipboard = no_clipboard;
+        app.update(CopyLines).unwrap();
+        let message = app.status_message.as_deref();
+        assert_eq!(message, Some("No clipboard tool found"));
+    }
+
+    #[test]
+    fn test_other_encodings_are_shown_but_binary_files_are_not() {
+        let tr = TestRepo::with_initial_commit();
+        let file = tr.workdir().join("a.c");
+        std::fs::write(&file, b"/* \xf6 */\nint f;\n").unwrap();
+        let mut app = App::new(&tr.path_str()).unwrap();
+        let ds = app.diff_state.as_ref().unwrap();
+        assert_eq!(ds.right_lines[0].source(), "/* \u{fffd} */");
+        assert_eq!(file_line(&file, 2).as_deref(), Some("int f;"));
+
+        std::fs::write(&file, b"\x89PNG\0").unwrap();
+        app.update(Message::AutoRefresh).unwrap();
+        assert!(app.diff_state.is_none());
+        assert_eq!(app.status_message.as_deref(), Some("Cannot diff: a.c"));
+    }
+
+    #[test]
     fn test_waiting_agent_gets_the_review_instead_of_the_clipboard() {
         let tr = TestRepo::with_initial_commit();
         tr.write_file("a.txt", "a\n");
@@ -2272,17 +2461,17 @@ mod tests {
         assert_eq!(call, ("a.rs".into(), Some(2), "\tf();".into()));
 
         let lib = tr.workdir().join("lib.rs");
-        app.show_definition("f", &lib, 5).unwrap();
+        app.show_definition("f", &[location(&lib, 5)]).unwrap();
         assert_eq!(shown(&app), ("lib.rs".into(), Some(5), "fn f() {}".into()));
         assert!(app.selected_file_entry().is_some_and(unstaged));
-        app.show_definition("f", &lib, 5).unwrap();
+        app.show_definition("f", &[location(&lib, 5)]).unwrap();
         let message = app.status_message.as_deref();
         assert_eq!(message, Some("This is the definition of f"));
 
         // On to a library, which has no changes and can be commented on
         let library = data.path().join("dep.rs");
         std::fs::write(&library, "x\ny\n").unwrap();
-        app.show_definition("y", &library, 2).unwrap();
+        app.show_definition("y", &[location(&library, 2)]).unwrap();
         let path = library.to_string_lossy().into_owned();
         assert_eq!(shown(&app), (path.clone(), Some(2), "y".into()));
         assert!(app.diff_state.as_ref().unwrap().hunks.is_empty());
@@ -2302,9 +2491,96 @@ mod tests {
         assert_eq!(app.active_panel, Panel::FileList);
 
         // Choosing another file means going on with something else
-        app.show_definition("f", &lib, 5).unwrap();
+        app.show_definition("f", &[location(&lib, 5)]).unwrap();
         update_all(&mut app, &[SwitchPanel, MoveDown, SwitchPanel, Back]);
         assert_eq!(app.active_panel, Panel::FileList);
+    }
+
+    #[test]
+    fn test_go_through_the_uses_of_a_name() {
+        let tr = TestRepo::with_initial_commit();
+        tr.add_and_commit("other.rs", "1\n  f(2);\n", "add other");
+        tr.write_file("a.rs", "fn f() {}\nf(0);\nf(1);\n");
+        let mut app = App::new(&tr.path_str()).unwrap();
+        let used = |path: &str, line| location(&tr.workdir().join(path), line);
+        let place = |app: &App| {
+            let ds = app.diff_state.as_ref().unwrap();
+            let line = ds.right_lines[ds.selection.cursor].line_no.unwrap();
+            (ds.file_path.clone(), line)
+        };
+        let is_listed = |app: &App| matches!(app.overlay, Overlay::References(_));
+        use Message::*;
+        app.update(SwitchPanel).unwrap();
+        let start = place(&app);
+
+        // Twice on one line, and in a library
+        let library = location(Path::new("/lib/dep.rs"), 1);
+        let found = [
+            used("other.rs", 2),
+            used("a.rs", 3),
+            used("a.rs", 3),
+            library,
+        ];
+        app.show_references("f".into(), &found).unwrap();
+        let Overlay::References(list) = &app.overlay else {
+            panic!("expected a list");
+        };
+        let entries: Vec<_> = list
+            .entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.line, e.changed))
+            .collect();
+        assert_eq!(entries, [("a.rs", 3, true), ("other.rs", 2, false)]);
+        assert_eq!(list.files["other.rs"], ["1", "  f(2);"]);
+
+        // Back from a use is the list, to go on with the next one
+        update_all(&mut app, &[MoveDown, MoveDown, GoToReference]);
+        assert_eq!(place(&app), ("other.rs".into(), 2));
+        assert!(!is_listed(&app));
+        // The server may still be finding out which functions the uses are in
+        let in_function = Location {
+            scope: "impl A › g".into(),
+            ..used("other.rs", 2)
+        };
+        app.add_scopes(&[in_function]);
+        app.update(Back).unwrap();
+        let Overlay::References(list) = &app.overlay else {
+            panic!("expected the list again");
+        };
+        let scopes: Vec<_> = list.entries.iter().map(|e| e.scope.as_str()).collect();
+        assert_eq!(scopes, ["", "impl A › g"]);
+        assert_eq!(place(&app), start);
+        update_all(&mut app, &[MoveUp, GoToReference]);
+        assert_eq!(place(&app), ("a.rs".into(), 3));
+        update_all(&mut app, &[Back, CloseOverlay]);
+        assert_eq!(place(&app), start);
+
+        // The agent adds a line above, both here and at a use in the list
+        app.show_references("f".into(), &found).unwrap();
+        update_all(&mut app, &[MoveDown, GoToReference]);
+        tr.write_file("a.rs", "// new\nfn f() {}\nf(0);\nf(1);\n");
+        tr.write_file("other.rs", "0\n1\n  f(2);\n");
+        update_all(&mut app, &[AutoRefresh, Back]);
+        assert_eq!(place(&app), (start.0.clone(), start.1 + 1));
+        tr.write_file("other.rs", "0\n0\n1\n  f(2);\n");
+        app.update(GoToReference).unwrap();
+        assert_eq!(place(&app), ("other.rs".into(), 4));
+        // The use that the cursor is on leads back to the list as well
+        app.show_references("f".into(), &[used("other.rs", 4), used("a.rs", 4)])
+            .unwrap();
+        update_all(&mut app, &[MoveDown, GoToReference]);
+        assert!(!is_listed(&app));
+        app.update(Back).unwrap();
+        assert!(is_listed(&app));
+        update_all(&mut app, &[CloseOverlay, Back, CloseOverlay]);
+        tr.write_file("other.rs", "1\n  f(2);\n");
+
+        // One use needs no list
+        app.show_references("f".into(), &found[..1]).unwrap();
+        assert_eq!(place(&app), ("other.rs".into(), 2));
+        app.show_references("f".into(), &found[3..]).unwrap();
+        let message = app.status_message.as_deref();
+        assert_eq!(message, Some("f is not used in this repository"));
     }
 
     #[test]
@@ -2326,7 +2602,7 @@ mod tests {
             .contains("not in the file"));
 
         update_all(&mut app, &[MoveDown, GoToDefinition]);
-        assert_eq!(app.names.as_ref().unwrap().len(), 2);
+        assert_eq!(app.names.as_ref().unwrap().1.len(), 2);
         assert!(app.is_typing());
         let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         app.handle_text_event(&Event::Key(esc)).unwrap();

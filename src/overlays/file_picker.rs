@@ -1,12 +1,12 @@
 use crate::theme::Theme;
-use crate::ui::centered_rect;
+use crate::ui::{centered_rect, render_list};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ratatui::layout::{Constraint, Layout, Position};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, ListItem, Paragraph};
 use ratatui::Frame;
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -139,14 +139,15 @@ pub fn render(state: &FilePickerState, theme: &Theme, frame: &mut Frame) {
         let color = if changed { theme.yellow } else { theme.fg };
         ListItem::new(state.files[i].as_str()).style(Style::default().fg(color))
     });
-    let list = List::new(items).highlight_style(
-        Style::default()
-            .bg(theme.selection_bg)
-            .add_modifier(Modifier::BOLD),
+    let selected = state.selected - top;
+    render_list(
+        items.collect(),
+        Block::new(),
+        selected,
+        theme,
+        frame,
+        list_area,
     );
-    let mut list_state = ListState::default();
-    list_state.select(Some(state.selected - top));
-    frame.render_stateful_widget(list, list_area, &mut list_state);
 }
 
 #[cfg(test)]

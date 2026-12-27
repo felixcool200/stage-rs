@@ -15,6 +15,7 @@ pub enum InputContext {
     GitLog,
     CommentList,
     PromptHistory,
+    References,
 }
 
 /// A key combination (code + modifiers).
@@ -164,6 +165,18 @@ static DIFF_VIEW: &[Binding] = &[
         show_in_hint: true,
     },
     Binding {
+        keys: &[KeyBind::plain(Char('r'))],
+        label: "references",
+        message: FindReferences,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Char('y'))],
+        label: "copy",
+        message: CopyLines,
+        show_in_hint: true,
+    },
+    Binding {
         keys: &[KeyBind::plain(Char('n'))],
         label: "next change",
         message: NextChange,
@@ -282,6 +295,33 @@ static GIT_LOG: &[Binding] = &[
     },
 ];
 
+static REFERENCES: &[Binding] = &[
+    Binding {
+        keys: &[KeyBind::plain(Up)],
+        label: "navigate",
+        message: MoveUp,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Down)],
+        label: "navigate",
+        message: MoveDown,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Enter)],
+        label: "go to",
+        message: GoToReference,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Esc), KeyBind::plain(Char('q'))],
+        label: "close",
+        message: CloseOverlay,
+        show_in_hint: true,
+    },
+];
+
 static COMMENT_LIST: &[Binding] = &[
     Binding {
         keys: &[KeyBind::plain(Down)],
@@ -375,6 +415,7 @@ fn bindings_for(ctx: InputContext) -> &'static [Binding] {
         InputContext::GitLog => GIT_LOG,
         InputContext::CommentList => COMMENT_LIST,
         InputContext::PromptHistory => PROMPT_HISTORY,
+        InputContext::References => REFERENCES,
     }
 }
 
@@ -455,6 +496,7 @@ mod tests {
         InputContext::GitLog,
         InputContext::CommentList,
         InputContext::PromptHistory,
+        InputContext::References,
     ];
 
     // ── Global keys ──
@@ -581,6 +623,8 @@ mod tests {
             // Terminals report a capital letter with Shift
             (KeyCode::Char('N'), shift, "PrevChange"),
             (KeyCode::Char('d'), plain, "GoToDefinition"),
+            (KeyCode::Char('r'), plain, "FindReferences"),
+            (KeyCode::Char('y'), plain, "CopyLines"),
             (KeyCode::Enter, plain, "WriteComment"),
         ];
         for (code, modifiers, expected) in cases {
@@ -618,6 +662,7 @@ mod tests {
             InputContext::GitLog,
             InputContext::CommentList,
             InputContext::PromptHistory,
+            InputContext::References,
         ] {
             for code in [KeyCode::Esc, KeyCode::Char('q')] {
                 assert!(

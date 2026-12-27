@@ -37,6 +37,7 @@ pub fn poll_event(app: &App) -> Result<Option<Message>> {
             Overlay::GitLog { .. } => InputContext::GitLog,
             Overlay::CommentList { .. } => InputContext::CommentList,
             Overlay::PromptHistory(_) => InputContext::PromptHistory,
+            Overlay::References(_) => InputContext::References,
             // Reads raw input, see App::handle_text_event
             Overlay::FilePicker(_) => return Ok(None),
             Overlay::None => unreachable!(),

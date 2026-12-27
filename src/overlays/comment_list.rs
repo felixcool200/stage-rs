@@ -1,11 +1,11 @@
 use crate::keymap::{self, InputContext};
 use crate::review::Comment;
 use crate::theme::Theme;
-use crate::ui::centered_rect;
+use crate::ui::{centered_rect, render_list};
 use ratatui::layout::{Constraint, Layout};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 
 /// Draw the comments that haven't been sent, with the selected one in full.
@@ -36,14 +36,7 @@ pub fn render(comments: &[Comment], selected: usize, theme: &Theme, frame: &mut 
             ]))
         })
         .collect();
-    let list = List::new(items).block(block).highlight_style(
-        Style::default()
-            .bg(theme.selection_bg)
-            .add_modifier(Modifier::BOLD),
-    );
-    let mut state = ListState::default();
-    state.select(Some(selected));
-    frame.render_stateful_widget(list, list_area, &mut state);
+    render_list(items, block, selected, theme, frame, list_area);
 
     let Some(comment) = comments.get(selected) else {
         return;

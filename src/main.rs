@@ -121,7 +121,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
         if let Some((file, line)) = app.pending_editor.take() {
             app.status_message = open_editor(terminal, app.repo.workdir(), &file, line)?;
         }
-        app.check_definition(Duration::ZERO)?;
+        app.check_lookup(Duration::ZERO)?;
         // Drawing is slower than handling a key, so when a key is held down,
         // catch up before drawing again
         if !crossterm::event::poll(Duration::ZERO)? {

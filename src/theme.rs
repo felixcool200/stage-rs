@@ -28,11 +28,6 @@ pub struct Theme {
     /// The row the selection cursor is on
     pub selection_cursor_bg: Color,
 
-    // Conflict
-    pub conflict_ours_bg: Color,
-    pub conflict_theirs_bg: Color,
-    pub conflict_theirs_accent: Color,
-
     // Syntax highlighting theme (syntect)
     pub syntax_theme: String,
 }
@@ -76,10 +71,6 @@ impl Theme {
             selection_bg: Color::Rgb(45, 60, 115),
             selection_cursor_bg: Color::Rgb(70, 95, 175),
 
-            conflict_ours_bg: Color::Rgb(10, 40, 50),
-            conflict_theirs_bg: Color::Rgb(40, 10, 50),
-            conflict_theirs_accent: Color::Rgb(255, 100, 255),
-
             syntax_theme: "base16-eighties.dark".into(),
         }
     }
@@ -107,10 +98,6 @@ impl Theme {
             diff_viewport_bg: Color::Rgb(44, 47, 60),
             selection_bg: Color::Rgb(70, 78, 130),
             selection_cursor_bg: Color::Rgb(95, 108, 180),
-
-            conflict_ours_bg: Color::Rgb(20, 50, 65),
-            conflict_theirs_bg: Color::Rgb(55, 20, 60),
-            conflict_theirs_accent: Color::Rgb(255, 121, 198),
 
             syntax_theme: "Dracula".into(),
         }

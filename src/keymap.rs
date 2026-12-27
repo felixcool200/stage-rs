@@ -11,7 +11,6 @@ use ratatui::text::{Line, Span};
 pub enum InputContext {
     FileList,
     DiffView,
-    ConflictNav,
     /// Selecting diff lines for a review comment
     Select,
     // Overlay contexts
@@ -228,37 +227,6 @@ static DIFF_VIEW: &[Binding] = &[
         label: "page",
         message: Message::PageDown,
         show_in_hint: false,
-    },
-];
-
-static CONFLICT_NAV: &[Binding] = &[
-    Binding {
-        keys: &[KeyBind::plain(Up)],
-        label: "navigate",
-        message: MoveUp,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Down)],
-        label: "navigate",
-        message: MoveDown,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[
-            KeyBind::plain(Left),
-            KeyBind::plain(Esc),
-            KeyBind::plain(Char('q')),
-        ],
-        label: "back",
-        message: CloseConflict,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Char(' '))],
-        label: "commands",
-        message: OpenWhichKey,
-        show_in_hint: true,
     },
 ];
 
@@ -554,7 +522,6 @@ fn bindings_for(ctx: InputContext) -> &'static [Binding] {
     match ctx {
         InputContext::FileList => FILE_LIST,
         InputContext::DiffView => DIFF_VIEW,
-        InputContext::ConflictNav => CONFLICT_NAV,
         InputContext::GitLog => GIT_LOG,
         InputContext::StashList => STASH_LIST,
         InputContext::WorktreeList => WORKTREE_LIST,
@@ -640,7 +607,6 @@ mod tests {
     const ALL_CONTEXTS: &[InputContext] = &[
         InputContext::FileList,
         InputContext::DiffView,
-        InputContext::ConflictNav,
         InputContext::GitLog,
         InputContext::StashList,
         InputContext::WorktreeList,
@@ -678,15 +644,6 @@ mod tests {
     }
 
     #[test]
-    fn test_q_closes_conflict() {
-        let q = key(KeyCode::Char('q'));
-        assert!(matches!(
-            resolve(InputContext::ConflictNav, q),
-            Some(Message::CloseConflict)
-        ));
-    }
-
-    #[test]
     fn test_tab_is_not_bound() {
         assert!(resolve(InputContext::FileList, key(KeyCode::Tab)).is_none());
         assert!(resolve(InputContext::DiffView, key(KeyCode::Tab)).is_none());
@@ -694,11 +651,7 @@ mod tests {
 
     #[test]
     fn test_space_opens_which_key() {
-        for ctx in [
-            InputContext::FileList,
-            InputContext::DiffView,
-            InputContext::ConflictNav,
-        ] {
+        for ctx in [InputContext::FileList, InputContext::DiffView] {
             assert!(
                 matches!(
                     resolve(ctx, key(KeyCode::Char(' '))),
@@ -825,20 +778,6 @@ mod tests {
     #[test]
     fn test_diff_right_is_unbound() {
         assert!(resolve(InputContext::DiffView, key(KeyCode::Right)).is_none());
-    }
-
-    // ── ConflictNav context ──
-
-    #[test]
-    fn test_conflictnav_left_and_esc_close() {
-        assert!(matches!(
-            resolve(InputContext::ConflictNav, key(KeyCode::Left)),
-            Some(Message::CloseConflict)
-        ));
-        assert!(matches!(
-            resolve(InputContext::ConflictNav, key(KeyCode::Esc)),
-            Some(Message::CloseConflict)
-        ));
     }
 
     // ── Overlay contexts ──

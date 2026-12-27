@@ -1,6 +1,5 @@
 mod app;
 mod clipboard;
-mod conflict;
 mod event;
 mod git;
 mod keymap;

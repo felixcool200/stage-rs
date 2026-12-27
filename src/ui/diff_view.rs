@@ -1,6 +1,5 @@
-use crate::app::{App, ConflictState, DiffState, Panel};
+use crate::app::{App, DiffState, Panel};
 use crate::git::{DiffLine, DiffLineKind};
-use crate::keymap::{self, InputContext};
 use crate::syntax;
 use crate::theme::Theme;
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
@@ -94,17 +93,6 @@ fn highlight_selection(ds: &DiffState, theme: &Theme, frame: &mut Frame, panel: 
 }
 
 pub fn render_right(app: &App, frame: &mut Frame, area: Rect) {
-    // If in conflict resolver mode
-    if let Some(cs) = &app.conflict_state {
-        let focused = app.active_panel == crate::app::Panel::DiffView;
-        render_conflict(frame, cs, focused, area, &app.theme);
-        return;
-    }
-
-    render_right_diff(app, frame, area);
-}
-
-fn render_right_diff(app: &App, frame: &mut Frame, area: Rect) {
     let theme = &app.theme;
     let is_focused = app.active_panel == Panel::DiffView;
     let border_color = if app.is_selecting() {
@@ -248,161 +236,6 @@ fn get_line_highlight(ds: &DiffState, display_row: usize, is_focused: bool) -> L
         }
         _ => LineHighlight::None,
     }
-}
-
-fn render_conflict(
-    frame: &mut Frame,
-    cs: &ConflictState,
-    focused: bool,
-    area: Rect,
-    theme: &Theme,
-) {
-    let section = &cs.sections[cs.current_section];
-
-    // Top status bar
-    let top_line = Line::from(vec![
-        Span::styled(
-            format!(" {} ", cs.file_path),
-            Style::default().fg(theme.fg).bg(theme.fg_dim),
-        ),
-        Span::styled(
-            format!(" {}/{} ", cs.current_section + 1, cs.sections.len()),
-            Style::default().fg(theme.yellow),
-        ),
-        Span::styled(
-            " CONFLICT ",
-            Style::default()
-                .fg(theme.black)
-                .bg(theme.red)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("  ", Style::default()),
-    ]);
-    let hint = keymap::hint_line(InputContext::ConflictNav, theme);
-    let top_line = {
-        let mut spans = top_line.spans;
-        spans.extend(hint.spans);
-        Line::from(spans)
-    };
-    let status_area = Rect { height: 1, ..area };
-    frame.render_widget(Paragraph::new(top_line), status_area);
-
-    // Side-by-side panels below status
-    let panels_area = Rect {
-        y: area.y + 1,
-        height: area.height.saturating_sub(1),
-        ..area
-    };
-    let halves = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(panels_area);
-
-    // Colors depend on focus: bright when focused, dim when viewing from file list
-    let (left_fg, left_border, left_bg) = if focused {
-        (theme.cyan, theme.cyan, theme.conflict_ours_bg)
-    } else {
-        (theme.fg_dim, theme.fg_dim, theme.bg)
-    };
-
-    let (right_fg, right_border, right_bg) = if focused {
-        (
-            theme.conflict_theirs_accent,
-            theme.conflict_theirs_accent,
-            theme.conflict_theirs_bg,
-        )
-    } else {
-        (theme.fg_dim, theme.fg_dim, theme.bg)
-    };
-
-    let left_title_fg = if focused { theme.cyan } else { theme.fg_dim };
-    let right_title_fg = if focused { theme.magenta } else { theme.fg_dim };
-
-    // Left panel (ours / left branch)
-    let left_block = Block::default()
-        .title(Span::styled(
-            format!(" {} ", cs.left_name),
-            Style::default()
-                .fg(left_title_fg)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(left_border))
-        .style(Style::default().bg(left_bg));
-
-    let left_inner = left_block.inner(halves[0]);
-    frame.render_widget(left_block, halves[0]);
-
-    // Gather context lines: before = previous suffix (or prefix), after = current suffix
-    let context_before: &[String] = if cs.current_section == 0 {
-        &cs.prefix
-    } else {
-        &cs.sections[cs.current_section - 1].suffix
-    };
-    let context_after: &[String] = &section.suffix;
-
-    let context_style = Style::default().fg(theme.fg_dim);
-    let marker_style = Style::default().fg(theme.fg_dim);
-
-    let mut left_lines: Vec<Line> = Vec::new();
-    for l in context_before {
-        left_lines.push(Line::from(Span::styled(format!("  {l}"), context_style)));
-    }
-    for l in &section.ours {
-        left_lines.push(Line::from(vec![
-            Span::styled("~ ", marker_style),
-            Span::styled(l.to_string(), Style::default().fg(left_fg).bg(left_bg)),
-        ]));
-    }
-    for l in context_after {
-        left_lines.push(Line::from(Span::styled(format!("  {l}"), context_style)));
-    }
-
-    // Scroll so the conflict lines are visible (skip context_before if it's too long)
-    let panel_height = left_inner.height as usize;
-    let conflict_start = context_before.len();
-    let scroll = if conflict_start > panel_height / 3 {
-        conflict_start.saturating_sub(panel_height / 3)
-    } else {
-        0
-    };
-
-    frame.render_widget(
-        Paragraph::new(left_lines).scroll((scroll as u16, 0)),
-        left_inner,
-    );
-
-    // Right panel (theirs / right branch)
-    let right_block = Block::default()
-        .title(Span::styled(
-            format!(" {} ", cs.right_name),
-            Style::default()
-                .fg(right_title_fg)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(right_border))
-        .style(Style::default().bg(right_bg));
-
-    let right_inner = right_block.inner(halves[1]);
-    frame.render_widget(right_block, halves[1]);
-
-    let mut right_lines: Vec<Line> = Vec::new();
-    for l in context_before {
-        right_lines.push(Line::from(Span::styled(format!("  {l}"), context_style)));
-    }
-    for l in &section.theirs {
-        right_lines.push(Line::from(vec![
-            Span::styled("~ ", marker_style),
-            Span::styled(l.to_string(), Style::default().fg(right_fg).bg(right_bg)),
-        ]));
-    }
-    for l in context_after {
-        right_lines.push(Line::from(Span::styled(format!("  {l}"), context_style)));
-    }
-
-    frame.render_widget(
-        Paragraph::new(right_lines).scroll((scroll as u16, 0)),
-        right_inner,
-    );
 }
 
 /// Push syntax-highlighted spans for a line's content, falling back to a single styled span.

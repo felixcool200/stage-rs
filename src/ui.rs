@@ -51,10 +51,7 @@ pub fn render(app: &App, frame: &mut Frame) {
     status_bar::render_header(app, frame, header);
     file_panel::render(app, frame, file_area);
 
-    if app.conflict_state.is_some() {
-        // Conflict resolver gets the full diff area
-        diff_view::render_right(app, frame, diff_area);
-    } else if !app.show_blame && app.diff_state.as_ref().is_some_and(DiffState::is_one_sided) {
+    if !app.show_blame && app.diff_state.as_ref().is_some_and(DiffState::is_one_sided) {
         // The left side has nothing to add (but blame is drawn there)
         diff_view::render_right(app, frame, diff_area);
     } else {

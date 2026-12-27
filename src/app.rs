@@ -1,5 +1,4 @@
 use crate::clipboard::copy_to_clipboard;
-use crate::conflict::parse_conflicts;
 use crate::git::{
     self, BlameLine, BranchEntry, DiffLine, FileEntry, FileStatus, GitRepo, Hunk, LogEntry,
 };
@@ -21,9 +20,6 @@ use std::time::Instant;
 const LARGE_FILE_THRESHOLD: u64 = 1_048_576;
 
 const NO_COMMENTS: &str = "No review comments (Enter on a diff to select lines)";
-
-// Re-export for other modules that import from crate::app
-pub use crate::conflict::ConflictState;
 
 pub struct App {
     pub repo: GitRepo,
@@ -53,8 +49,6 @@ pub struct App {
     pub show_blame: bool,
     /// Which-key popup entries (None = popup closed)
     pub which_key: Option<Vec<WhichKeyEntry>>,
-    /// Conflict view state
-    pub conflict_state: Option<ConflictState>,
     /// Syntax highlighter
     pub highlighter: Highlighter,
     /// UI color theme
@@ -228,8 +222,6 @@ pub enum Message {
     MarkDidNotWork,
     // Theme
     CycleTheme,
-    // Conflict view
-    CloseConflict,
     // Overlay actions
     CloseOverlay,
     Quit,
@@ -267,7 +259,6 @@ impl App {
             blame_source: None,
             show_blame: false,
             which_key: None,
-            conflict_state: None,
             highlighter,
             theme,
             term_height: 24,
@@ -336,13 +327,6 @@ impl App {
                         message: YankToClipboard,
                     });
                 }
-            }
-            Panel::DiffView if self.conflict_state.is_some() => {
-                entries.push(WhichKeyEntry {
-                    key: 'r',
-                    label: "refresh",
-                    message: Refresh,
-                });
             }
             Panel::DiffView => {
                 entries.push(WhichKeyEntry {
@@ -416,9 +400,6 @@ impl App {
             // ── Blame / yank ─────────────────────────────────────────────
             Message::ToggleBlame => self.handle_toggle_blame(),
             Message::YankToClipboard => self.handle_yank(),
-
-            // ── Conflict view ────────────────────────────────────────────
-            Message::CloseConflict => self.active_panel = Panel::FileList,
 
             // ── Filter ───────────────────────────────────────────────────
             Message::StartFilter => self.file_filter = Some(String::new()),
@@ -635,7 +616,6 @@ impl App {
     pub fn panel_context(&self) -> InputContext {
         match self.active_panel {
             Panel::FileList => InputContext::FileList,
-            Panel::DiffView if self.conflict_state.is_some() => InputContext::ConflictNav,
             Panel::DiffView if self.is_selecting() => InputContext::Select,
             Panel::DiffView => InputContext::DiffView,
         }
@@ -1031,7 +1011,6 @@ impl App {
         match switched {
             Ok(()) => {
                 self.diff_state = None;
-                self.conflict_state = None;
                 self.blame_data = None;
                 self.blame_source = None;
                 self.large_file_skipped = None;
@@ -1271,12 +1250,6 @@ impl App {
             }
             return Ok(());
         }
-        if let Some(cs) = &mut self.conflict_state {
-            if cs.current_section > 0 {
-                cs.current_section -= 1;
-            }
-            return Ok(());
-        }
         if let Some(ds) = &mut self.diff_state {
             ds.scroll = ds.scroll.saturating_sub(1);
             Self::update_current_hunk_from_scroll(ds);
@@ -1355,12 +1328,6 @@ impl App {
                 self.header_selected = true;
                 self.selected_index = 0;
                 self.load_selected_diff()?;
-            }
-            return Ok(());
-        }
-        if let Some(cs) = &mut self.conflict_state {
-            if cs.current_section < cs.sections.len().saturating_sub(1) {
-                cs.current_section += 1;
             }
             return Ok(());
         }
@@ -1504,34 +1471,6 @@ impl App {
         }
     }
 
-    /// Load the conflict view for `path`. Returns false when the file can't be
-    /// read or has no conflict markers left (e.g. resolved but not yet staged).
-    fn load_conflict(&mut self, path: &str) -> bool {
-        let full_path = self.repo.workdir().join(path);
-        let Some(parsed) = std::fs::read_to_string(&full_path)
-            .ok()
-            .and_then(|content| parse_conflicts(&content))
-        else {
-            return false;
-        };
-        // Keep the section position when the file changes under us
-        let current_section = self
-            .conflict_state
-            .as_ref()
-            .filter(|cs| cs.file_path == path)
-            .map(|cs| cs.current_section.min(parsed.sections.len() - 1))
-            .unwrap_or(0);
-        self.conflict_state = Some(ConflictState {
-            file_path: path.to_string(),
-            sections: parsed.sections,
-            current_section,
-            prefix: parsed.prefix,
-            left_name: parsed.left_name,
-            right_name: parsed.right_name,
-        });
-        true
-    }
-
     fn load_selected_diff(&mut self) -> Result<()> {
         self.large_file_skipped = None;
         let (path, status) = if let Some(path) = &self.opened_file {
@@ -1544,16 +1483,8 @@ impl App {
         } else {
             // Nothing selected (e.g. every change was committed) — drop stale views
             self.diff_state = None;
-            self.conflict_state = None;
             return Ok(());
         };
-
-        // Conflict files open in the conflict view while markers remain
-        if status == FileStatus::Conflict && self.load_conflict(&path) {
-            self.diff_state = None;
-            return Ok(());
-        }
-        self.conflict_state = None;
 
         if self.show_blame {
             self.load_blame(&path);
@@ -2076,35 +2007,22 @@ mod tests {
         assert_eq!(right_side_text(&app), ["second"]);
     }
 
-    // ── Conflict view ──
-
     #[test]
-    fn test_conflict_file_opens_conflict_view() {
+    fn test_conflicted_file_shows_a_diff_with_its_markers() {
         let tr = TestRepo::with_initial_commit();
         make_conflict(&tr);
         let mut app = App::new(&tr.path_str()).unwrap();
         select_path(&mut app, "hello.txt");
 
-        let cs = app.conflict_state.as_ref().expect("conflict view open");
-        assert_eq!(cs.sections.len(), 1);
-        assert_eq!(cs.sections[0].ours, vec!["ours"]);
-        assert_eq!(cs.sections[0].theirs, vec!["theirs"]);
-        assert!(app.diff_state.is_none());
-    }
-
-    #[test]
-    fn test_conflict_view_falls_back_to_diff_once_markers_are_gone() {
-        let tr = TestRepo::with_initial_commit();
-        make_conflict(&tr);
-        let mut app = App::new(&tr.path_str()).unwrap();
-        select_path(&mut app, "hello.txt");
-        assert!(app.conflict_state.is_some());
+        let ds = app.diff_state.as_ref().unwrap();
+        assert!(ds.left_lines.iter().any(|l| l.content == "ours"));
+        let right = right_side_text(&app);
+        assert!(right.iter().any(|l| l.starts_with("<<<<<<<")), "{right:?}");
+        assert!(right.contains(&"theirs".to_string()));
 
         // Resolved on disk but not yet staged: still a conflict entry in git
         tr.write_file("hello.txt", "resolved\n");
         app.update(Message::AutoRefresh).unwrap();
-
-        assert!(app.conflict_state.is_none());
         assert!(right_side_text(&app).contains(&"resolved".to_string()));
     }
 

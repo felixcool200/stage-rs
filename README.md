@@ -13,7 +13,6 @@ stage-rs is made for watching an AI agent work: the agent stages, commits, and r
 - **Side-by-side diff view** with syntax highlighting, for staged, unstaged, and untracked files
 - **Auto-refresh** every 2 seconds — the selection follows the file you're looking at as it moves between sections
 - **Worktree switcher** — jump between the main worktree and every linked one
-- **Merge conflict view** — ours and theirs side by side, one conflict at a time
 - **Git log** with full side-by-side commit diffs
 - **Branch and stash lists**
 - **Git blame** annotations inline with diffs
@@ -45,7 +44,7 @@ stage-rs /path/to/repo
 | `←` | Diff → file list |
 | `Space` | Open commands menu |
 | `/` | Filter file list |
-| `q` | Quit (or close an overlay / leave the conflict view) |
+| `q` | Quit (or close an overlay) |
 | `Ctrl+C` | Quit |
 
 ### Reviewing

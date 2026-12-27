@@ -19,7 +19,7 @@ cargo fmt                          # Format
 
 stage-rs is for reviewing code written by AI agents. The reviewer reads diffs, comments on lines, and copies the comments out as one prompt for the agent.
 
-It is a **read-only** viewer of the repository. An AI agent (or the user, in another terminal) stages, commits, stashes, rebases, and resolves conflicts; stage-rs shows the result. Do not add features that write to the repository, index, refs, or working tree. Switching which worktree is being viewed is fine — it only changes what the viewer reads. Reviews are stored under `$XDG_DATA_HOME/stage-rs` (normally `~/.local/share/stage-rs`), never in the repository.
+It is a **read-only** viewer of the repository. An AI agent (or the user, in another terminal) stages, commits, stashes, rebases, and resolves conflicts; stage-rs shows the result. Do not add features that write to the repository, index, refs, or working tree. Switching which worktree is being viewed is fine — it only changes what the viewer reads. `o` opens `$EDITOR` to look up definitions; what the user does there is up to them, so stage-rs needs no language server of its own. Reviews are stored under `$XDG_DATA_HOME/stage-rs` (normally `~/.local/share/stage-rs`), never in the repository.
 
 ## Architecture
 
@@ -74,5 +74,6 @@ Prompts are copied by piping them to system clipboard tools (`wl-copy`, `xclip`,
 
 - `Overlay` variants: GitLog, WorktreeList, CommitDetail, CommentList, PromptHistory, FilePicker. Each has an `InputContext` in `keymap.rs` and a renderer in `ui/popup.rs` or `overlays/`.
 - `DiffLine.content` has tabs expanded for display. Use `source()` for text that leaves the app, and `line_no` for file line numbers; display rows are not file lines.
+- `App.pending_editor` is set by `Message::OpenEditor`; the main loop then hands the terminal to `$EDITOR` and takes it back when it exits.
 - `App.opened_file` is a file from the file picker without changes. While it is set, it is shown instead of the selected entry; moving in the file list clears it.
 - Switching worktree replaces `App.repo` with a `GitRepo` opened at the new path and resets view state.

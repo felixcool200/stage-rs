@@ -161,6 +161,12 @@ static DIFF_VIEW: &[Binding] = &[
         show_in_hint: true,
     },
     Binding {
+        keys: &[KeyBind::plain(Char('o'))],
+        label: "editor",
+        message: OpenEditor,
+        show_in_hint: true,
+    },
+    Binding {
         keys: &[KeyBind::shift(Down)],
         label: "scroll",
         message: MoveDown,
@@ -362,6 +368,12 @@ static SELECT: &[Binding] = &[
         keys: &[KeyBind::shift(Down)],
         label: "select more",
         message: ExtendDown,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Char('o'))],
+        label: "editor",
+        message: OpenEditor,
         show_in_hint: true,
     },
     Binding {

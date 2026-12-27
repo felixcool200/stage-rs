@@ -10,7 +10,7 @@ use crate::syntax::Highlighter;
 use crate::theme::Theme;
 use color_eyre::Result;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Files larger than this (1 MB) require explicit confirmation to diff.
@@ -59,6 +59,8 @@ pub struct App {
     pub comments: Vec<Comment>,
     /// The comment being written (None = text box closed)
     pub draft: Option<CommentDraft>,
+    /// File and line the main loop should open in the editor
+    pub pending_editor: Option<(PathBuf, usize)>,
     clipboard: fn(&str) -> Result<()>,
 }
 
@@ -91,6 +93,18 @@ impl DiffState {
                 .left_lines
                 .iter()
                 .all(|l| l.kind == git::DiffLineKind::Spacer)
+    }
+
+    /// The row to act on when nothing is selected: where the current hunk
+    /// starts, or the top line if that's off screen.
+    fn start_row(&self) -> usize {
+        let visible = self.scroll..self.scroll + self.viewport_height;
+        self.hunks
+            .get(self.current_hunk)
+            .map(|h| h.display_start)
+            .filter(|row| visible.contains(row))
+            .unwrap_or(self.scroll)
+            .min(self.left_lines.len().saturating_sub(1))
     }
 }
 
@@ -175,6 +189,7 @@ pub enum Message {
     Refresh,
     AutoRefresh,
     ToggleBlame,
+    OpenEditor,
     // Read-only browsers
     OpenFilePicker,
     OpenWorktreeList,
@@ -248,6 +263,7 @@ impl App {
             store: Store::open_default(),
             comments: Vec::new(),
             draft: None,
+            pending_editor: None,
             clipboard: copy_to_clipboard,
         };
         app.load_comments();
@@ -355,8 +371,9 @@ impl App {
                 }
             }
 
-            // ── Blame ────────────────────────────────────────────────────
+            // ── Look up ──────────────────────────────────────────────────
             Message::ToggleBlame => self.handle_toggle_blame(),
+            Message::OpenEditor => self.handle_open_editor(),
 
             // ── Read-only browsers ───────────────────────────────────────
             Message::OpenFilePicker => self.handle_open_file_picker(),
@@ -548,6 +565,27 @@ impl App {
         };
     }
 
+    /// Have the main loop open the editor at the selected line. Definitions
+    /// are looked up there, with the editor's own language server.
+    fn handle_open_editor(&mut self) {
+        let Some(ds) = &self.diff_state else {
+            return;
+        };
+        let file = self.repo.workdir().join(&ds.file_path);
+        if !file.exists() {
+            self.status_message = Some(format!("{} was deleted", ds.file_path));
+            return;
+        }
+        let row = ds.selection.map_or_else(|| ds.start_row(), |s| s.cursor);
+        // Removed lines aren't in the file, so use the closest one that is
+        let (before, after) = ds.right_lines.split_at(row);
+        let line = after
+            .iter()
+            .chain(before.iter().rev())
+            .find_map(|l| l.line_no);
+        self.pending_editor = Some((file, line.unwrap_or(1)));
+    }
+
     // ── Review handlers ──────────────────────────────────────────────────────
 
     /// The keymap for the focused panel, when no overlay is open.
@@ -586,15 +624,7 @@ impl App {
         else {
             return;
         };
-        // Start at the current hunk, or at the top line if it's off screen
-        let visible = ds.scroll..ds.scroll + ds.viewport_height;
-        let row = ds
-            .hunks
-            .get(ds.current_hunk)
-            .map(|h| h.display_start)
-            .filter(|row| visible.contains(row))
-            .unwrap_or(ds.scroll)
-            .min(ds.left_lines.len() - 1);
+        let row = ds.start_row();
         ds.selection = Some(Selection {
             anchor: row,
             cursor: row,
@@ -1792,6 +1822,37 @@ mod tests {
         tr.write_file("hello.txt", "resolved\n");
         app.update(Message::AutoRefresh).unwrap();
         assert!(right_side_text(&app).contains(&"resolved".to_string()));
+    }
+
+    #[test]
+    fn test_open_editor_at_the_selected_line() {
+        let tr = TestRepo::with_initial_commit();
+        tr.add_and_commit("a.rs", "one\ntwo\nthree\n", "add");
+        tr.add_and_commit("gone.rs", "x\n", "add");
+        tr.write_file("a.rs", "new\none\nthree\n");
+        std::fs::remove_file(tr.workdir().join("gone.rs")).unwrap();
+        let mut app = App::new(&tr.path_str()).unwrap();
+        let mut line_after = |messages: &[Message]| {
+            update_all(&mut app, messages);
+            let (file, line) = app.pending_editor.take().unwrap();
+            assert_eq!(file, tr.workdir().join("a.rs"));
+            line
+        };
+
+        // Rows: +new, one, -two, three
+        use Message::*;
+        assert_eq!(line_after(&[SwitchPanel, OpenEditor]), 1);
+        assert_eq!(line_after(&[StartSelect, SelectDown, OpenEditor]), 2);
+        assert_eq!(line_after(&[SelectDown, OpenEditor]), 3, "removed line");
+        assert!(
+            app.is_selecting(),
+            "the selection is still there afterwards"
+        );
+
+        select_path(&mut app, "gone.rs");
+        app.update(OpenEditor).unwrap();
+        assert!(app.pending_editor.is_none());
+        assert_eq!(app.status_message.as_deref(), Some("gone.rs was deleted"));
     }
 
     // ── Read-only browsers ──

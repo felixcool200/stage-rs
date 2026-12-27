@@ -14,6 +14,7 @@ stage-rs is made for watching an AI agent work: the agent stages, commits, and r
 - **Auto-refresh** every 2 seconds — the selection follows the file you're looking at as it moves between sections
 - **Worktree switcher** — jump between the main worktree and every linked one
 - **Git log** with full side-by-side commit diffs
+- **Go to definition** — open `$EDITOR` at the line you are on, look things up there, and quit to come back to the review
 - **Git blame** annotations inline with diffs
 - **Find any file** with `/`, changed or not
 - **Context-sensitive commands** via Space (which-key style popup)
@@ -56,6 +57,8 @@ stage-rs /path/to/repo
 | `Space` `c` | List comments: go to (`Enter`), edit (`e`), delete (`d`) |
 | `Space` `p` | Copy the review prompt, and move its comments to the history |
 | `Space` `h` | Prompt history: copy again (`y`), mark as worked (`+`) or not (`-`) |
+
+To see what a function does, press `o` on its line. That opens `$EDITOR` there; in Helix, put the cursor on the name (`/name`, `Enter`), then `gd` goes to the definition and `Ctrl-o` back. When you quit the editor, the review is as you left it.
 
 Auto-refresh pauses while you select and write, so the code doesn't move under you.
 

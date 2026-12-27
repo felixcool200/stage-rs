@@ -13,6 +13,9 @@ mod ui;
 use app::{App, Overlay};
 use color_eyre::Result;
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+use crossterm::execute;
+use crossterm::terminal::{enable_raw_mode, EnterAlternateScreen};
+use std::path::Path;
 use std::time::Duration;
 
 fn main() -> Result<()> {
@@ -65,10 +68,10 @@ fn main() -> Result<()> {
     let mut terminal = ratatui::init();
     // Pasting into a comment must not count as typing: a line break would save it
     // and the rest would run as commands
-    let result = crossterm::execute!(std::io::stdout(), EnableBracketedPaste)
+    let result = execute!(std::io::stdout(), EnableBracketedPaste)
         .map_err(Into::into)
         .and_then(|()| run(&mut terminal, &mut app));
-    let _ = crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     result
 }
@@ -90,6 +93,9 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
             // popup is 80% of terminal height, minus 2 border rows
             *viewport_height = (term_height * 80 / 100).saturating_sub(2);
         }
+        if let Some((file, line)) = app.pending_editor.take() {
+            app.status_message = open_editor(terminal, app.repo.workdir(), &file, line)?;
+        }
         terminal.draw(|frame| ui::render(app, frame))?;
 
         if app.is_typing() {
@@ -109,6 +115,40 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Hand the terminal to `$EDITOR` until it exits. Returns a message if it
+/// couldn't be started; errors are about the terminal itself.
+fn open_editor(
+    terminal: &mut ratatui::DefaultTerminal,
+    workdir: &Path,
+    file: &Path,
+    line: usize,
+) -> Result<Option<String>> {
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "vi".into());
+    execute!(std::io::stdout(), DisableBracketedPaste)?;
+    ratatui::restore();
+    // Through a shell, since $EDITOR can hold arguments too
+    let status = std::process::Command::new("sh")
+        .args(["-c", &format!("{editor} \"$@\""), "sh"])
+        .arg(format!("+{line}"))
+        .arg(file)
+        .current_dir(workdir)
+        .status();
+    enable_raw_mode()?;
+    execute!(
+        std::io::stdout(),
+        EnterAlternateScreen,
+        EnableBracketedPaste
+    )?;
+    terminal.clear()?;
+    Ok(match status {
+        Ok(status) if status.success() => None,
+        Ok(status) => Some(format!("{editor}: {status}")),
+        Err(e) => Some(format!("Cannot start {editor}: {e}")),
+    })
 }
 
 fn poll_key() -> Result<Option<crossterm::event::KeyEvent>> {

@@ -1,4 +1,4 @@
-use crate::app::{App, DiffViewMode, Panel};
+use crate::app::{App, Panel};
 use crate::keymap::{self, InputContext};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -24,7 +24,21 @@ pub fn render_header(app: &App, frame: &mut Frame, area: Rect) {
         format!(" {}", ab_parts.join(" "))
     };
 
+    let worktree = app
+        .repo
+        .workdir()
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
     let line = Line::from(vec![
+        Span::styled(
+            format!(" {worktree} "),
+            Style::default()
+                .fg(app.theme.black)
+                .bg(app.theme.blue)
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::styled(
             format!("  {branch}{ab_str} "),
             Style::default()
@@ -49,23 +63,16 @@ pub fn render_header(app: &App, frame: &mut Frame, area: Rect) {
 }
 
 pub fn render_footer(app: &App, frame: &mut Frame, area: Rect) {
-    let in_line_mode = app
-        .diff_state
-        .as_ref()
-        .map(|ds| ds.view_mode == DiffViewMode::LineNav)
-        .unwrap_or(false);
-
-    let (mode_label, mode_bg) = match (app.active_panel, in_line_mode) {
-        (Panel::FileList, _) => ("FILES", app.theme.blue),
-        (Panel::DiffView, false) => ("NORMAL", app.theme.blue),
-        (Panel::DiffView, true) => ("SELECT", app.theme.magenta),
+    let mode_label = match app.active_panel {
+        Panel::FileList => "FILES",
+        Panel::DiffView => "DIFF",
     };
 
     let mut spans = vec![Span::styled(
         format!(" {mode_label} "),
         Style::default()
             .fg(app.theme.black)
-            .bg(mode_bg)
+            .bg(app.theme.blue)
             .add_modifier(Modifier::BOLD),
     )];
 
@@ -74,27 +81,11 @@ pub fn render_footer(app: &App, frame: &mut Frame, area: Rect) {
             format!(" {} ", ds.file_path),
             Style::default().fg(app.theme.fg),
         ));
-        match ds.view_mode {
-            DiffViewMode::HunkNav if !ds.hunks.is_empty() => {
-                spans.push(Span::styled(
-                    format!("hunk {}/{} ", ds.current_hunk + 1, ds.hunks.len()),
-                    Style::default().fg(app.theme.cyan),
-                ));
-            }
-            DiffViewMode::LineNav => {
-                let sel = ds.selected_lines.len();
-                let total = ds.hunk_changed_rows.len();
-                let verb = if ds.is_staged {
-                    "to unstage"
-                } else {
-                    "selected"
-                };
-                spans.push(Span::styled(
-                    format!("{sel}/{total} lines {verb} "),
-                    Style::default().fg(app.theme.magenta),
-                ));
-            }
-            _ => {}
+        if !ds.hunks.is_empty() {
+            spans.push(Span::styled(
+                format!("hunk {}/{} ", ds.current_hunk + 1, ds.hunks.len()),
+                Style::default().fg(app.theme.cyan),
+            ));
         }
     }
 
@@ -105,10 +96,10 @@ pub fn render_footer(app: &App, frame: &mut Frame, area: Rect) {
         ));
     }
 
-    let ctx = match (app.active_panel, in_line_mode) {
-        (Panel::FileList, _) => InputContext::FileList,
-        (Panel::DiffView, false) => InputContext::DiffHunkNav,
-        (Panel::DiffView, true) => InputContext::DiffLineNav,
+    let ctx = match app.active_panel {
+        Panel::FileList => InputContext::FileList,
+        Panel::DiffView if app.conflict_state.is_some() => InputContext::ConflictNav,
+        Panel::DiffView => InputContext::DiffView,
     };
     spans.push(Span::styled(" | ", Style::default().fg(app.theme.fg_dim)));
     spans.extend(keymap::hint_line(ctx, &app.theme).spans);

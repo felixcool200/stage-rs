@@ -14,17 +14,8 @@ pub struct ConflictState {
 pub struct ConflictSection {
     pub ours: Vec<String>,
     pub theirs: Vec<String>,
-    pub resolution: ConflictResolution,
     /// Lines between this conflict and the next
     pub suffix: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum ConflictResolution {
-    Unresolved,
-    Ours,
-    Theirs,
-    Both,
 }
 
 pub(crate) struct ParsedConflicts {
@@ -76,7 +67,6 @@ pub fn parse_conflicts(content: &str) -> Option<ParsedConflicts> {
             sections.push(ConflictSection {
                 ours,
                 theirs,
-                resolution: ConflictResolution::Unresolved,
                 suffix,
             });
         } else {
@@ -131,16 +121,6 @@ mod tests {
         assert_eq!(parsed.sections[0].suffix, vec!["after".to_string()]);
         assert_eq!(parsed.left_name, "HEAD");
         assert_eq!(parsed.right_name, "feature-x");
-    }
-
-    #[test]
-    fn test_parse_initial_resolution_is_unresolved() {
-        let content = "<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> branch\n";
-        let parsed = parse_conflicts(content).expect("should parse");
-        assert_eq!(
-            parsed.sections[0].resolution,
-            ConflictResolution::Unresolved
-        );
     }
 
     #[test]

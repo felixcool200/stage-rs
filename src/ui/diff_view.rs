@@ -1,4 +1,4 @@
-use crate::app::{App, ConflictResolution, ConflictState, DiffState, DiffViewMode, Panel};
+use crate::app::{App, ConflictState, DiffState, Panel};
 use crate::git::DiffLineKind;
 use crate::keymap::{self, InputContext};
 use crate::syntax;
@@ -85,10 +85,6 @@ pub fn render_left(app: &App, frame: &mut Frame, area: Rect) {
                 }
             }
 
-            // Show selection indicator in line mode
-            if ds.view_mode == DiffViewMode::LineNav && dl.hunk_index.is_some() {
-                spans.push(line_mode_marker(ds, i, theme));
-            }
             spans.push(Span::styled(line_num, num_style));
             let visible = skip_chars(&dl.content, ds.h_scroll);
             push_highlighted_content(app, visible, &dl.kind, text_style, &mut spans);
@@ -123,25 +119,10 @@ fn render_right_diff(app: &App, frame: &mut Frame, area: Rect) {
             } else {
                 "Working Tree"
             };
-            let mode_info = match ds.view_mode {
-                DiffViewMode::HunkNav if !ds.hunks.is_empty() => {
-                    format!(" [hunk {}/{}]", ds.current_hunk + 1, ds.hunks.len())
-                }
-                DiffViewMode::LineNav => {
-                    let sel = ds.selected_lines.len();
-                    let total = ds.hunk_changed_rows.len();
-                    let verb = if ds.is_staged {
-                        "to unstage"
-                    } else {
-                        "selected"
-                    };
-                    format!(
-                        " [{sel}/{total} {verb} | hunk {}/{}]",
-                        ds.current_hunk + 1,
-                        ds.hunks.len()
-                    )
-                }
-                _ => String::new(),
+            let mode_info = if ds.hunks.is_empty() {
+                String::new()
+            } else {
+                format!(" [hunk {}/{}]", ds.current_hunk + 1, ds.hunks.len())
             };
             format!(" {panel_label}: {}{} ", ds.file_path, mode_info)
         }
@@ -197,12 +178,7 @@ fn render_right_diff(app: &App, frame: &mut Frame, area: Rect) {
             let line_num = format!("{:>4} ", i + 1);
             let (num_style, text_style) = line_styles(&dl.kind, &highlight, theme);
 
-            let mut spans = Vec::new();
-            // Show selection indicator in line mode
-            if ds.view_mode == DiffViewMode::LineNav && dl.hunk_index.is_some() {
-                spans.push(line_mode_marker(ds, i, theme));
-            }
-            spans.push(Span::styled(line_num, num_style));
+            let mut spans = vec![Span::styled(line_num, num_style)];
             let visible = skip_chars(&dl.content, ds.h_scroll);
             push_highlighted_content(app, visible, &dl.kind, text_style, &mut spans);
             Line::from(spans)
@@ -230,48 +206,21 @@ fn render_right_diff(app: &App, frame: &mut Frame, area: Rect) {
 enum LineHighlight {
     None,
     CurrentHunk,
-    CursorLine,
-    SelectedStage,
-    SelectedUnstage,
 }
 
-fn get_line_highlight(
-    ds: &crate::app::DiffState,
-    display_row: usize,
-    is_focused: bool,
-) -> LineHighlight {
+fn get_line_highlight(ds: &DiffState, display_row: usize, is_focused: bool) -> LineHighlight {
     if !is_focused {
         return LineHighlight::None;
     }
-
-    match ds.view_mode {
-        DiffViewMode::LineNav => {
-            if ds.selected_lines.contains(&display_row) {
-                if ds.is_staged {
-                    LineHighlight::SelectedUnstage
-                } else {
-                    LineHighlight::SelectedStage
-                }
-            } else if display_row == ds.cursor_line {
-                LineHighlight::CursorLine
-            } else {
-                LineHighlight::None
-            }
+    match ds.hunks.get(ds.current_hunk) {
+        Some(hunk)
+            if display_row >= hunk.display_start
+                && display_row < hunk.display_end
+                && ds.left_lines[display_row].hunk_index.is_some() =>
+        {
+            LineHighlight::CurrentHunk
         }
-        DiffViewMode::HunkNav => {
-            if let Some(hunk) = ds.hunks.get(ds.current_hunk) {
-                if display_row >= hunk.display_start
-                    && display_row < hunk.display_end
-                    && ds.left_lines[display_row].hunk_index.is_some()
-                {
-                    LineHighlight::CurrentHunk
-                } else {
-                    LineHighlight::None
-                }
-            } else {
-                LineHighlight::None
-            }
-        }
+        _ => LineHighlight::None,
     }
 }
 
@@ -284,13 +233,6 @@ fn render_conflict(
 ) {
     let section = &cs.sections[cs.current_section];
 
-    let (res_label, res_color) = match section.resolution {
-        ConflictResolution::Unresolved => ("UNRESOLVED", theme.red),
-        ConflictResolution::Ours => (&*cs.left_name, theme.cyan),
-        ConflictResolution::Theirs => (&*cs.right_name, theme.magenta),
-        ConflictResolution::Both => ("BOTH", theme.green),
-    };
-
     // Top status bar
     let top_line = Line::from(vec![
         Span::styled(
@@ -302,10 +244,10 @@ fn render_conflict(
             Style::default().fg(theme.yellow),
         ),
         Span::styled(
-            format!(" {res_label} "),
+            " CONFLICT ",
             Style::default()
                 .fg(theme.black)
-                .bg(res_color)
+                .bg(theme.red)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled("  ", Style::default()),
@@ -328,54 +270,25 @@ fn render_conflict(
     let halves = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(panels_area);
 
-    let left_selected = matches!(
-        section.resolution,
-        ConflictResolution::Ours | ConflictResolution::Both
-    );
-    let right_selected = matches!(
-        section.resolution,
-        ConflictResolution::Theirs | ConflictResolution::Both
-    );
-
     // Colors depend on focus: bright when focused, dim when viewing from file list
-    let (left_fg, left_border, left_bg) = if left_selected {
+    let (left_fg, left_border, left_bg) = if focused {
         (theme.cyan, theme.cyan, theme.conflict_ours_bg)
-    } else if focused {
-        (
-            theme.conflict_dim_fg,
-            theme.conflict_dim_border,
-            theme.conflict_dim_bg,
-        )
     } else {
         (theme.fg_dim, theme.fg_dim, theme.bg)
     };
 
-    let (right_fg, right_border, right_bg) = if right_selected {
+    let (right_fg, right_border, right_bg) = if focused {
         (
             theme.conflict_theirs_accent,
             theme.conflict_theirs_accent,
             theme.conflict_theirs_bg,
         )
-    } else if focused {
-        (
-            theme.conflict_dim_fg,
-            theme.conflict_dim_border,
-            theme.conflict_dim_bg,
-        )
     } else {
         (theme.fg_dim, theme.fg_dim, theme.bg)
     };
 
-    let left_title_fg = if focused || left_selected {
-        theme.cyan
-    } else {
-        theme.fg_dim
-    };
-    let right_title_fg = if focused || right_selected {
-        theme.magenta
-    } else {
-        theme.fg_dim
-    };
+    let left_title_fg = if focused { theme.cyan } else { theme.fg_dim };
+    let right_title_fg = if focused { theme.magenta } else { theme.fg_dim };
 
     // Left panel (ours / left branch)
     let left_block = Block::default()
@@ -515,9 +428,6 @@ fn truncate_str(s: &str, max_len: usize) -> String {
 
 fn line_styles(kind: &DiffLineKind, highlight: &LineHighlight, theme: &Theme) -> (Style, Style) {
     let (bg, change_bg_boost) = match highlight {
-        LineHighlight::CursorLine => (theme.diff_cursor_bg, true),
-        LineHighlight::SelectedStage => (theme.diff_selected_stage_bg, true),
-        LineHighlight::SelectedUnstage => (theme.diff_selected_unstage_bg, true),
         LineHighlight::CurrentHunk => (theme.diff_hunk_bg, true),
         LineHighlight::None => (theme.bg, false),
     };
@@ -535,59 +445,18 @@ fn line_styles(kind: &DiffLineKind, highlight: &LineHighlight, theme: &Theme) ->
                 theme.diff_removed_bg
             }),
         ),
-        DiffLineKind::Added => {
-            let is_unstage = *highlight == LineHighlight::SelectedUnstage;
-            (
-                Style::default().fg(theme.fg_dim).bg(bg),
-                Style::default()
-                    .fg(if is_unstage { theme.red } else { theme.green })
-                    .bg(if is_unstage {
-                        if change_bg_boost {
-                            theme.diff_removed_bg_bright
-                        } else {
-                            theme.diff_removed_bg
-                        }
-                    } else if change_bg_boost {
-                        theme.diff_added_bg_bright
-                    } else {
-                        theme.diff_added_bg
-                    }),
-            )
-        }
+        DiffLineKind::Added => (
+            Style::default().fg(theme.fg_dim).bg(bg),
+            Style::default().fg(theme.green).bg(if change_bg_boost {
+                theme.diff_added_bg_bright
+            } else {
+                theme.diff_added_bg
+            }),
+        ),
         DiffLineKind::Spacer => (
             Style::default().fg(theme.fg_dim).bg(bg),
             Style::default().fg(theme.fg_dim).bg(bg),
         ),
-    }
-}
-
-/// Produce the 2-char selection marker for line-by-line mode.
-fn line_mode_marker(ds: &DiffState, row: usize, theme: &Theme) -> Span<'static> {
-    let is_selected = ds.selected_lines.contains(&row);
-    let is_cursor = row == ds.cursor_line;
-    let (mark, mark_color) = if ds.is_staged {
-        ("-", theme.red)
-    } else {
-        ("+", theme.green)
-    };
-    match (is_cursor, is_selected) {
-        (true, true) => Span::styled(
-            ">>",
-            Style::default()
-                .fg(theme.orange)
-                .add_modifier(Modifier::BOLD),
-        ),
-        (true, false) => Span::styled(
-            "> ",
-            Style::default()
-                .fg(theme.orange)
-                .add_modifier(Modifier::BOLD),
-        ),
-        (false, true) => Span::styled(
-            format!(" {mark}"),
-            Style::default().fg(mark_color).add_modifier(Modifier::BOLD),
-        ),
-        (false, false) => Span::styled("  ", Style::default()),
     }
 }
 

@@ -11,9 +11,10 @@ When a test passes alone but fails in a suite or behaves non-deterministically, 
 
 ## Project specifics
 
-- All unit tests currently live alongside the code they exercise. The `git/diff.rs` module hosts the test suite for partial-staging behavior — keep new diff/hunk/line tests there.
+- All unit tests currently live alongside the code they exercise. The `git/diff.rs` module hosts the diff computation tests — keep new diff/hunk tests there.
+- The app never writes to the repo, so tests create the state they need through `TestRepo` (`add_and_commit`, `stash`, `add_worktree`) or git2 directly, then assert on what the viewer shows.
 - `tests/create_test_repo.sh` is a fixture script that builds a throwaway git repo for manual TUI verification. It is not a `cargo test` target.
-- `cargo test test_apply_hunk` runs tests by name pattern; use this when iterating on a single behavior.
+- `cargo test test_compute_diff` runs tests by name pattern; use this when iterating on a single behavior.
 
 | Symptom | Likely cause |
 |---|---|

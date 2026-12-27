@@ -4,7 +4,7 @@ use crate::theme::Theme;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
 
 pub fn render(app: &App, frame: &mut Frame) {
@@ -18,12 +18,6 @@ pub fn render(app: &App, frame: &mut Frame) {
 
     match &app.overlay {
         Overlay::None => {}
-        Overlay::Confirm { message, .. } => {
-            render_confirm(frame, message, theme);
-        }
-        Overlay::CommitInput { input, amend } => {
-            render_commit_input(frame, input, *amend, theme);
-        }
         Overlay::GitLog {
             entries,
             selected,
@@ -34,158 +28,16 @@ pub fn render(app: &App, frame: &mut Frame) {
         Overlay::StashList(state) => {
             crate::overlays::stash_list::render(state, theme, frame);
         }
-        Overlay::BranchList {
-            entries,
-            selected,
-            creating,
-        } => {
-            render_branch_list(frame, entries, *selected, creating.as_deref(), theme);
+        Overlay::WorktreeList(state) => {
+            crate::overlays::worktree_list::render(state, theme, frame);
+        }
+        Overlay::BranchList { entries, selected } => {
+            render_branch_list(frame, entries, *selected, theme);
         }
         Overlay::CommitDetail { .. } => {
             render_commit_detail(app, frame);
         }
-        Overlay::Rebase {
-            entries, selected, ..
-        } => {
-            render_rebase(frame, entries, *selected, theme);
-        }
-        Overlay::DirtyCheckout {
-            branch,
-            has_conflicts,
-        } => {
-            render_dirty_checkout(frame, branch, *has_conflicts, theme);
-        }
     }
-}
-
-fn render_confirm(frame: &mut Frame, message: &str, theme: &Theme) {
-    let area = super::centered_rect(50, 20, frame.area());
-    frame.render_widget(Clear, area);
-
-    let block = Block::default()
-        .title(" Confirm ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.red))
-        .style(Style::default().bg(theme.bg));
-
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let hint = keymap::hint_line(InputContext::Confirm, theme);
-    let lines = vec![
-        Line::from(""),
-        Line::from(Span::styled(message, Style::default().fg(theme.fg))),
-        Line::from(""),
-        hint,
-    ];
-
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-    frame.render_widget(paragraph, inner);
-}
-
-fn render_dirty_checkout(frame: &mut Frame, branch: &str, has_conflicts: bool, theme: &Theme) {
-    let area = super::centered_rect(50, 25, frame.area());
-    frame.render_widget(Clear, area);
-
-    let block = Block::default()
-        .title(" Uncommitted Changes ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.yellow))
-        .style(Style::default().bg(theme.bg));
-
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let mut lines = vec![
-        Line::from(""),
-        Line::from(Span::styled(
-            "You have uncommitted changes.".to_string(),
-            Style::default().fg(theme.fg),
-        )),
-        Line::from(Span::styled(
-            format!("Switch to {branch}?"),
-            Style::default().fg(theme.yellow),
-        )),
-        Line::from(""),
-    ];
-
-    lines.extend(keymap::dirty_checkout_hint_line(has_conflicts, theme));
-
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-    frame.render_widget(paragraph, inner);
-}
-
-fn render_commit_input(
-    frame: &mut Frame,
-    input: &crate::text_input::TextInput,
-    amend: bool,
-    theme: &Theme,
-) {
-    let area = super::centered_rect(60, 50, frame.area());
-    frame.render_widget(Clear, area);
-
-    let title = if amend {
-        " Amend Commit (Ctrl+S to confirm, Esc to cancel) "
-    } else {
-        " Commit (Ctrl+S to confirm, Esc to cancel) "
-    };
-
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.yellow))
-        .style(Style::default().bg(theme.bg));
-
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    // Split inner area: text input on top, fixed hint at bottom
-    let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).split(inner);
-    let text_area = chunks[0];
-    let hint_area = chunks[1];
-
-    // Build styled lines for text input
-    let mut lines: Vec<Line> = Vec::new();
-    for line_text in input.lines.iter() {
-        let display = if line_text.is_empty() {
-            " "
-        } else {
-            line_text.as_str()
-        };
-        lines.push(Line::from(Span::styled(
-            display,
-            Style::default().fg(theme.fg),
-        )));
-    }
-
-    // Fill remaining with ~ indicators
-    let text_height = text_area.height as usize;
-    while lines.len() < text_height {
-        lines.push(Line::from(Span::styled(
-            "~",
-            Style::default().fg(theme.fg_dim),
-        )));
-    }
-
-    let paragraph = Paragraph::new(lines);
-    frame.render_widget(paragraph, text_area);
-
-    // Place real terminal cursor
-    let cursor_x = text_area.x + input.cursor_col as u16;
-    let cursor_y = text_area.y + input.cursor_row as u16;
-    frame.set_cursor_position(ratatui::layout::Position {
-        x: cursor_x,
-        y: cursor_y,
-    });
-
-    // Fixed hint at bottom (derived from keymap + Enter:new line which is text-input specific)
-    let mut hint_spans = vec![Span::styled(" ", Style::default())];
-    hint_spans.extend(keymap::hint_line(InputContext::CommitInput, theme).spans);
-    hint_spans.push(Span::styled("  ", Style::default()));
-    hint_spans.push(Span::styled("Enter", Style::default().fg(theme.yellow)));
-    hint_spans.push(Span::styled(":new line", Style::default().fg(theme.fg_dim)));
-    let hint_lines = vec![Line::from(""), Line::from(hint_spans)];
-    frame.render_widget(Paragraph::new(hint_lines), hint_area);
 }
 
 fn render_git_log(
@@ -244,20 +96,15 @@ fn render_branch_list(
     frame: &mut Frame,
     entries: &[crate::git::BranchEntry],
     selected: usize,
-    creating: Option<&str>,
     theme: &Theme,
 ) {
     let area = super::centered_rect(60, 60, frame.area());
     frame.render_widget(Clear, area);
 
-    let title: Line = if creating.is_some() {
-        Line::from(" New Branch (Enter to create, Esc to cancel) ")
-    } else {
-        let mut spans = vec![Span::from(" Branches ")];
-        spans.extend(keymap::hint_line(InputContext::BranchList, theme).spans);
-        spans.push(Span::from(" "));
-        Line::from(spans)
-    };
+    let mut title_spans = vec![Span::from(" Branches ")];
+    title_spans.extend(keymap::hint_line(InputContext::BranchList, theme).spans);
+    title_spans.push(Span::from(" "));
+    let title = Line::from(title_spans);
 
     let block = Block::default()
         .title(title)
@@ -267,29 +114,6 @@ fn render_branch_list(
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
-
-    if let Some(name) = creating {
-        let lines = vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                "  Branch name:",
-                Style::default().fg(theme.fg),
-            )),
-            Line::from(vec![
-                Span::styled("  ", Style::default()),
-                Span::styled(name, Style::default().fg(theme.cyan)),
-                Span::styled(
-                    "_",
-                    Style::default()
-                        .fg(theme.fg)
-                        .add_modifier(Modifier::SLOW_BLINK),
-                ),
-            ]),
-        ];
-        let paragraph = Paragraph::new(lines);
-        frame.render_widget(paragraph, inner);
-        return;
-    }
 
     let items: Vec<ListItem> = entries
         .iter()
@@ -460,57 +284,6 @@ fn commit_line_style(
         DiffLineKind::Added => (theme.green, theme.diff_added_bg),
         DiffLineKind::Spacer => (theme.fg_dim, theme.bg),
     }
-}
-
-fn render_rebase(
-    frame: &mut Frame,
-    entries: &[crate::app::RebaseEntry],
-    selected: usize,
-    theme: &Theme,
-) {
-    let area = super::centered_rect(75, 60, frame.area());
-    frame.render_widget(Clear, area);
-
-    let mut title_spans = vec![Span::from(" Interactive Rebase ")];
-    title_spans.extend(keymap::hint_line(InputContext::Rebase, theme).spans);
-    title_spans.push(Span::from(" "));
-
-    let block = Block::default()
-        .title(Line::from(title_spans))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.magenta))
-        .style(Style::default().bg(theme.bg));
-
-    let items: Vec<ListItem> = entries
-        .iter()
-        .map(|e| {
-            let action_color = match e.action {
-                crate::app::RebaseAction::Pick => theme.green,
-                crate::app::RebaseAction::Squash => theme.yellow,
-                crate::app::RebaseAction::Drop => theme.red,
-            };
-            ListItem::new(Line::from(vec![
-                Span::styled(
-                    format!("{:>7} ", e.action.label()),
-                    Style::default()
-                        .fg(action_color)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!("{} ", e.hash), Style::default().fg(theme.yellow)),
-                Span::styled(&e.message, Style::default().fg(theme.fg)),
-            ]))
-        })
-        .collect();
-
-    let list = List::new(items).block(block).highlight_style(
-        Style::default()
-            .bg(theme.fg_dim)
-            .add_modifier(Modifier::BOLD),
-    );
-
-    let mut state = ListState::default();
-    state.select(Some(selected));
-    frame.render_stateful_widget(list, area, &mut state);
 }
 
 fn render_which_key(frame: &mut Frame, entries: &[WhichKeyEntry], theme: &Theme) {

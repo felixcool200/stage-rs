@@ -9,11 +9,15 @@ cargo build                        # Debug build
 cargo run                          # Build and run
 cargo run -- /path/to/repo         # Run against specific repo
 cargo test                         # Run all tests
-cargo test test_apply_hunk         # Run tests matching name pattern
+cargo test test_compute_diff       # Run tests matching name pattern
 cargo test -- --nocapture          # Show println!/dbg! output
 cargo clippy                       # Lint
 cargo fmt                          # Format
 ```
+
+## Product shape
+
+stage-rs is a **read-only** viewer. An AI agent (or the user, in another terminal) stages, commits, stashes, rebases, and resolves conflicts; stage-rs shows the result. Do not add features that write to the repository, index, refs, or working tree. Switching which worktree is being viewed is fine — it only changes what the viewer reads.
 
 ## Architecture
 
@@ -23,36 +27,30 @@ cargo fmt                          # Format
 2. **Update** → `app.rs` `App::update(Message)` handles all state transitions in a single match
 3. **View** → `ui/` modules render the current `App` state as ratatui widgets (pure functions, no mutation)
 
-The main loop in `main.rs` drives this cycle and has multiple input paths:
+The main loop in `main.rs` drives this cycle and has three input paths:
 - Normal mode: keymap resolution via `event.rs`
-- Commit input: raw text input to `TextInput`
-- Edit mode: suspends TUI and launches `$EDITOR`
 - Filter mode: character input for file search
-- Branch creation: character input for branch name
-- Conflict resolver: dedicated key handlers
+- Which-key popup: single-key command selection
 
-When a modal overlay is active, key routing bypasses the normal keymap and goes through overlay-specific handlers in `event.rs`.
+When a modal overlay is active, key routing bypasses the normal keymap and goes through the overlay's `InputContext` in `event.rs`.
 
 ### Key modules
 
-- **`app.rs`** — Central state (`App` struct), `Message` enum, `Overlay` enum for modal popups, `DiffState` for diff navigation. Holds `TextInput` (defined in `text_input.rs`) for commit-message editing and `ConflictState` (defined in `conflict.rs`) for merge resolution. This is the largest file and the heart of the app.
-- **`git/`** — All git2 interactions behind a `GitRepo` wrapper. `diff.rs` contains the diff computation engine using the `similar` crate plus hunk/line-level staging logic. `operations.rs` has stage/unstage/commit/stash/branch/remote operations. `log.rs` has commit log, blame, and commit diff. `status.rs` builds the file list. `test_helpers.rs` (cfg(test) only) provides the `TestRepo` fixture used across the suite.
-- **`keymap.rs`** — Table-driven key resolution with `InputContext` (FileList, DiffHunkNav, DiffLineNav) determining which bindings are active. Vim and Helix keymaps share navigation but differ in selection semantics.
-- **`ui/`** — Pure rendering. Two-panel layout: file list (30 cols fixed) + side-by-side diff (50/50 split). Overlays render on top via `popup.rs`. `diff_view.rs` handles conflict resolver and blame annotations.
+- **`app.rs`** — Central state (`App` struct), `Message` enum, `Overlay` enum for modal popups, `DiffState` for diff navigation, and `ConflictState` (defined in `conflict.rs`) for the conflict view. This is the largest file and the heart of the app.
+- **`git/`** — All git2 interactions behind a `GitRepo` wrapper, all read-only. `diff.rs` computes side-by-side diffs using the `similar` crate. `log.rs` has commit log, blame, and commit diff. `status.rs` builds the file list. `refs.rs` lists branches and stashes. `worktree.rs` lists the main and linked worktrees. `test_helpers.rs` (cfg(test) only) provides the `TestRepo` fixture used across the suite.
+- **`overlays/`** — Self-contained overlays that own their state, navigation, and renderer: `stash_list.rs`, `worktree_list.rs`. Other overlays still live inline in `app.rs` / `ui/popup.rs`.
+- **`keymap.rs`** — Table-driven key resolution with `InputContext` (FileList, DiffView, ConflictNav, plus one per overlay) determining which bindings are active. Hint lines in the UI are derived from the same tables.
+- **`ui/`** — Pure rendering. Two-panel layout: file list (30 cols fixed) + side-by-side diff (50/50 split). Overlays render on top via `popup.rs`. `diff_view.rs` also renders the conflict view and blame annotations.
 - **`theme.rs`** — Color theme system (default, Dracula). `Theme` struct defines all palette colors, diff backgrounds, and conflict colors.
 - **`syntax.rs`** — Syntax highlighting via syntect. `Highlighter` wraps syntect and produces ratatui `Span`s with per-line coloring.
 
 ### Testing
 
-Tests live in `#[cfg(test)] mod tests` blocks beside the code they exercise. Unit tests on pure functions live in `git/diff.rs`, `keymap.rs`, and `syntax.rs`. Integration tests in `git/operations.rs`, `git/status.rs`, `git/log.rs`, and `app.rs` drive a real `git2::Repository` via `git/test_helpers.rs::TestRepo` — a `tempfile::TempDir` + `Repository::init` with user config preset. Use `TestRepo::with_initial_commit()` when a test needs an existing HEAD; use `TestRepo::new()` for tests that exercise the initial-commit path. The TUI rendering layer (`ui/`), conflict parser (`conflict.rs`), and `text_input.rs` currently have no tests.
+Tests live in `#[cfg(test)] mod tests` blocks beside the code they exercise. Unit tests on pure functions live in `git/diff.rs`, `keymap.rs`, `conflict.rs`, and `syntax.rs`. Integration tests in `git/status.rs`, `git/log.rs`, `git/refs.rs`, `git/worktree.rs`, `overlays/`, and `app.rs` drive a real `git2::Repository` via `git/test_helpers.rs::TestRepo` — a `tempfile::TempDir` + `Repository::init` with user config preset. Use `TestRepo::with_initial_commit()` when a test needs an existing HEAD; use `TestRepo::new()` for tests that exercise the initial-commit path. Because the app never writes, tests set up repository state themselves: `TestRepo::stash()` creates stashes and `TestRepo::add_worktree()` creates linked worktrees. The TUI rendering layer (`ui/`) has no tests.
 
-### Partial staging flow
+### Following external changes
 
-Hunk and line staging don't use git's patch machinery. Instead, `apply_hunk()` / `apply_lines()` in `git/diff.rs` walk the diff output and reconstruct a new file by cherry-picking which changes to include, then `stage_content()` writes the result as a blob directly to the git index.
-
-### Remote operations
-
-Push, pull, and fetch shell out to `git` CLI rather than using git2's remote API, to leverage existing SSH keys and credential helpers. The TUI is suspended during these commands so SSH can prompt for passphrases.
+The viewer only learns about changes by polling: auto-refresh runs every 2 sec while no overlay is open. On refresh the selection follows the selected file by path (and status section when the file appears twice), so the view doesn't jump when the agent stages or commits something. Conflict files open in the conflict view while they still contain markers and fall back to a regular diff once the markers are gone.
 
 ### Clipboard
 
@@ -61,7 +59,7 @@ Yank operations pipe text to system clipboard tools (`wl-copy`, `xclip`, or `xse
 ## Dependencies
 
 - **ratatui 0.29** + **crossterm 0.28** — TUI framework and terminal backend
-- **git2 0.19** — libgit2 bindings (all git operations)
+- **git2 0.19** — libgit2 bindings (all git operations). It has no `Repository::commondir`; `git/worktree.rs` reads the worktree `commondir` file instead.
 - **similar 2** — Text diffing engine (with `text` feature)
 - **color-eyre 0.6** — Error handling
 - **syntect 5** — Syntax highlighting (default syntaxes/themes, regex-onig backend)
@@ -69,8 +67,7 @@ Yank operations pipe text to system clipboard tools (`wl-copy`, `xclip`, or `xse
 
 ## Special patterns to know
 
-- `main.rs` has multiple `poll_*` functions for different input modes (text input, filter, which-key, branch creation). The main loop dispatches to the right one based on current app state.
+- `main.rs` has `poll_*` functions for the filter and which-key input modes. The main loop dispatches to the right one based on current app state.
 - Auto-refresh (2 sec timer) is disabled while any overlay is open.
-- `Overlay::Confirm` gates destructive operations (undo, amend, discard) behind a y/n dialog.
-- `Overlay` has many variants: Confirm, CommitInput, GitLog, StashList, BranchList, CommitDetail, Rebase, DirtyCheckout. Each has its own key handler in `event.rs` and renderer in `popup.rs`.
-- Interactive rebase uses a temp script as `GIT_SEQUENCE_EDITOR` to drive `git rebase -i`.
+- `Overlay` variants: GitLog, StashList, WorktreeList, BranchList, CommitDetail. Each has an `InputContext` in `keymap.rs` and a renderer in `ui/popup.rs` or `overlays/`.
+- Switching worktree replaces `App.repo` with a `GitRepo` opened at the new path and resets view state.

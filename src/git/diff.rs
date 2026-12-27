@@ -1,7 +1,6 @@
 use color_eyre::{eyre::eyre, Result};
 use git2::Repository;
 use similar::{ChangeTag, TextDiff};
-use std::collections::BTreeSet;
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -152,119 +151,9 @@ pub fn compute_diff(old: &str, new: &str) -> (Vec<DiffLine>, Vec<DiffLine>, Vec<
     (left_lines, right_lines, hunks)
 }
 
-/// Apply only the specified hunk to the index content, producing a new file.
-pub fn apply_hunk(old: &str, new: &str, selected_hunk: usize) -> String {
-    let diff = TextDiff::from_lines(old, new);
-    let mut result = Vec::new();
-    let mut current_hunk: usize = 0;
-    let mut in_change = false;
-
-    for change in diff.iter_all_changes() {
-        match change.tag() {
-            ChangeTag::Equal => {
-                if in_change {
-                    current_hunk += 1;
-                    in_change = false;
-                }
-                result.push(change.value().to_string());
-            }
-            ChangeTag::Delete => {
-                in_change = true;
-                if current_hunk != selected_hunk {
-                    result.push(change.value().to_string());
-                }
-            }
-            ChangeTag::Insert => {
-                in_change = true;
-                if current_hunk == selected_hunk {
-                    result.push(change.value().to_string());
-                }
-            }
-        }
-    }
-
-    result.join("")
-}
-
-/// Apply only the specified display rows to the index content.
-/// `selected_rows` contains display row indices of changed lines to stage.
-/// Display rows map 1:1 with diff changes (same order as compute_diff output).
-pub fn apply_lines(old: &str, new: &str, selected_rows: &BTreeSet<usize>) -> String {
-    let diff = TextDiff::from_lines(old, new);
-    let mut result = Vec::new();
-    let mut display_row: usize = 0;
-
-    for change in diff.iter_all_changes() {
-        match change.tag() {
-            ChangeTag::Equal => {
-                result.push(change.value().to_string());
-                display_row += 1;
-            }
-            ChangeTag::Delete => {
-                if !selected_rows.contains(&display_row) {
-                    // Not staging this deletion — keep the old line
-                    result.push(change.value().to_string());
-                }
-                display_row += 1;
-            }
-            ChangeTag::Insert => {
-                if selected_rows.contains(&display_row) {
-                    // Staging this addition — include the new line
-                    result.push(change.value().to_string());
-                }
-                display_row += 1;
-            }
-        }
-    }
-
-    result.join("")
-}
-
-/// Get all display rows that are changed lines within a hunk.
-pub fn changed_rows_in_hunk(hunk: &Hunk, left_lines: &[DiffLine]) -> Vec<usize> {
-    (hunk.display_start..hunk.display_end)
-        .filter(|&i| {
-            left_lines[i].hunk_index.is_some() && left_lines[i].kind != DiffLineKind::Spacer
-                || (i < left_lines.len()
-                    && left_lines[i].kind == DiffLineKind::Spacer
-                    && left_lines[i].hunk_index.is_some())
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_apply_hunk_stages_only_selected() {
-        let old = "line1\nline2\nline3\nline4\nline5\n";
-        let new = "line1\nchanged2\nline3\nline4\nadded\nline5\n";
-
-        let result0 = apply_hunk(old, new, 0);
-        assert_eq!(result0, "line1\nchanged2\nline3\nline4\nline5\n");
-
-        let result1 = apply_hunk(old, new, 1);
-        assert_eq!(result1, "line1\nline2\nline3\nline4\nadded\nline5\n");
-    }
-
-    #[test]
-    fn test_apply_hunk_pure_addition() {
-        let old = "a\nb\n";
-        let new = "a\nnew\nb\n";
-
-        let result = apply_hunk(old, new, 0);
-        assert_eq!(result, "a\nnew\nb\n");
-    }
-
-    #[test]
-    fn test_apply_hunk_pure_deletion() {
-        let old = "a\ndelete_me\nb\n";
-        let new = "a\nb\n";
-
-        let result = apply_hunk(old, new, 0);
-        assert_eq!(result, "a\nb\n");
-    }
 
     #[test]
     fn test_compute_diff_hunk_count() {
@@ -273,65 +162,6 @@ mod tests {
 
         let (_, _, hunks) = compute_diff(old, new);
         assert_eq!(hunks.len(), 2);
-    }
-
-    #[test]
-    fn test_apply_lines_selective() {
-        // old: line1, line2, line3, line4, line5
-        // new: line1, changed2, line3, changed4, line5
-        // Display rows:
-        //   0: Equal "line1"
-        //   1: Delete "line2"   (hunk 0)
-        //   2: Insert "changed2" (hunk 0)
-        //   3: Equal "line3"
-        //   4: Delete "line4"   (hunk 1)
-        //   5: Insert "changed4" (hunk 1)
-        //   6: Equal "line5"
-        let old = "line1\nline2\nline3\nline4\nline5\n";
-        let new = "line1\nchanged2\nline3\nchanged4\nline5\n";
-
-        // Stage only the first change (rows 1 and 2)
-        let mut selected = BTreeSet::new();
-        selected.insert(1); // delete line2
-        selected.insert(2); // insert changed2
-        let result = apply_lines(old, new, &selected);
-        assert_eq!(result, "line1\nchanged2\nline3\nline4\nline5\n");
-
-        // Stage only the second change (rows 4 and 5)
-        let mut selected = BTreeSet::new();
-        selected.insert(4); // delete line4
-        selected.insert(5); // insert changed4
-        let result = apply_lines(old, new, &selected);
-        assert_eq!(result, "line1\nline2\nline3\nchanged4\nline5\n");
-    }
-
-    #[test]
-    fn test_apply_lines_stage_only_addition() {
-        // Stage only the insert, not the delete in a replace
-        let old = "a\nold\nb\n";
-        let new = "a\nnew\nb\n";
-        // row 0: Equal "a"
-        // row 1: Delete "old"
-        // row 2: Insert "new"
-        // row 3: Equal "b"
-
-        // Stage only the addition (keep old line AND add new)
-        let mut selected = BTreeSet::new();
-        selected.insert(2);
-        let result = apply_lines(old, new, &selected);
-        assert_eq!(result, "a\nold\nnew\nb\n");
-    }
-
-    #[test]
-    fn test_apply_lines_stage_only_deletion() {
-        let old = "a\nold\nb\n";
-        let new = "a\nnew\nb\n";
-
-        // Stage only the deletion (remove old, don't add new)
-        let mut selected = BTreeSet::new();
-        selected.insert(1);
-        let result = apply_lines(old, new, &selected);
-        assert_eq!(result, "a\nb\n");
     }
 
     #[test]
@@ -398,49 +228,5 @@ mod tests {
             assert!(hunk.display_start < hunk.display_end);
             assert!(hunk.display_end <= left.len());
         }
-    }
-
-    #[test]
-    fn test_changed_rows_in_hunk() {
-        let old = "a\nb\nc\nd\ne\n";
-        let new = "a\nB\nc\nd\nE\n";
-        let (left, _, hunks) = compute_diff(old, new);
-
-        assert_eq!(hunks.len(), 2);
-        let rows0 = changed_rows_in_hunk(&hunks[0], &left);
-        let rows1 = changed_rows_in_hunk(&hunks[1], &left);
-
-        // Each hunk should have changed rows within its range
-        for &r in &rows0 {
-            assert!(r >= hunks[0].display_start && r < hunks[0].display_end);
-        }
-        for &r in &rows1 {
-            assert!(r >= hunks[1].display_start && r < hunks[1].display_end);
-        }
-
-        // Both hunks should have non-empty changed rows
-        assert!(!rows0.is_empty());
-        assert!(!rows1.is_empty());
-    }
-
-    #[test]
-    fn test_apply_hunk_no_change_when_wrong_index() {
-        let old = "a\nb\nc\n";
-        let new = "a\nB\nc\n";
-
-        // Selecting a hunk index that doesn't exist should keep old content
-        let result = apply_hunk(old, new, 99);
-        assert_eq!(result, old);
-    }
-
-    #[test]
-    fn test_apply_lines_empty_selection() {
-        let old = "a\nold\nb\n";
-        let new = "a\nnew\nb\n";
-
-        // No rows selected = keep old content
-        let selected = BTreeSet::new();
-        let result = apply_lines(old, new, &selected);
-        assert_eq!(result, old);
     }
 }

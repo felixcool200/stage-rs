@@ -10,17 +10,14 @@ use ratatui::text::{Line, Span};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputContext {
     FileList,
-    DiffHunkNav,
-    DiffLineNav,
+    DiffView,
     ConflictNav,
     // Overlay contexts
-    Confirm,
-    CommitInput,
     GitLog,
     StashList,
+    WorktreeList,
     BranchList,
     CommitDetail,
-    Rebase,
 }
 
 /// A key combination (code + modifiers).
@@ -34,12 +31,6 @@ impl KeyBind {
         Self {
             code,
             modifiers: KeyModifiers::NONE,
-        }
-    }
-    pub const fn ctrl(c: char) -> Self {
-        Self {
-            code: KeyCode::Char(c),
-            modifiers: KeyModifiers::CONTROL,
         }
     }
     pub const fn shift(code: KeyCode) -> Self {
@@ -161,7 +152,7 @@ static FILE_LIST: &[Binding] = &[
     },
 ];
 
-static DIFF_HUNK_NAV: &[Binding] = &[
+static DIFF_VIEW: &[Binding] = &[
     Binding {
         keys: &[KeyBind::shift(Down)],
         label: "scroll",
@@ -205,77 +196,10 @@ static DIFF_HUNK_NAV: &[Binding] = &[
         show_in_hint: false,
     },
     Binding {
-        keys: &[KeyBind::plain(Enter), KeyBind::plain(Right)],
-        label: "lines",
-        message: EnterLineMode,
-        show_in_hint: true,
-    },
-    Binding {
         keys: &[KeyBind::plain(Char('q'))],
         label: "quit",
         message: Quit,
         show_in_hint: false,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Char(' '))],
-        label: "commands",
-        message: OpenWhichKey,
-        show_in_hint: true,
-    },
-];
-
-static DIFF_LINE_NAV: &[Binding] = &[
-    Binding {
-        keys: &[KeyBind::shift(Down)],
-        label: "next hunk",
-        message: NextHunk,
-        show_in_hint: false,
-    },
-    Binding {
-        keys: &[KeyBind::shift(Up)],
-        label: "prev hunk",
-        message: PrevHunk,
-        show_in_hint: false,
-    },
-    Binding {
-        keys: &[KeyBind::shift(Left)],
-        label: "scroll ←",
-        message: ScrollLeft,
-        show_in_hint: false,
-    },
-    Binding {
-        keys: &[KeyBind::shift(Right)],
-        label: "scroll →",
-        message: ScrollRight,
-        show_in_hint: false,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Up)],
-        label: "lines",
-        message: MoveUp,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Down)],
-        label: "lines",
-        message: MoveDown,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Enter), KeyBind::plain(Right)],
-        label: "toggle",
-        message: ToggleLine,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[
-            KeyBind::plain(Esc),
-            KeyBind::plain(Left),
-            KeyBind::plain(Char('q')),
-        ],
-        label: "back",
-        message: ExitLineMode,
-        show_in_hint: true,
     },
     Binding {
         keys: &[KeyBind::plain(Char(' '))],
@@ -310,48 +234,8 @@ static CONFLICT_NAV: &[Binding] = &[
     },
     Binding {
         keys: &[KeyBind::plain(Char(' '))],
-        label: "actions",
+        label: "commands",
         message: OpenWhichKey,
-        show_in_hint: true,
-    },
-];
-
-static CONFIRM: &[Binding] = &[
-    Binding {
-        keys: &[KeyBind::plain(Char('y')), KeyBind::plain(Enter)],
-        label: "yes",
-        message: ConfirmAction,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[
-            KeyBind::plain(Char('n')),
-            KeyBind::plain(Esc),
-            KeyBind::plain(Char('q')),
-        ],
-        label: "no",
-        message: CloseOverlay,
-        show_in_hint: true,
-    },
-];
-
-static COMMIT_INPUT: &[Binding] = &[
-    Binding {
-        keys: &[KeyBind::ctrl('c')],
-        label: "cancel",
-        message: CloseOverlay,
-        show_in_hint: false,
-    },
-    Binding {
-        keys: &[KeyBind::ctrl('s'), KeyBind::ctrl('d')],
-        label: "commit",
-        message: ConfirmCommit,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Esc)],
-        label: "cancel",
-        message: CloseOverlay,
         show_in_hint: true,
     },
 ];
@@ -382,12 +266,6 @@ static GIT_LOG: &[Binding] = &[
         show_in_hint: true,
     },
     Binding {
-        keys: &[KeyBind::plain(Char('r'))],
-        label: "rebase",
-        message: StartRebase,
-        show_in_hint: true,
-    },
-    Binding {
         keys: &[KeyBind::plain(Esc), KeyBind::plain(Char('q'))],
         label: "close",
         message: CloseOverlay,
@@ -409,21 +287,30 @@ static STASH_LIST: &[Binding] = &[
         show_in_hint: false,
     },
     Binding {
-        keys: &[KeyBind::plain(Char('p')), KeyBind::plain(Enter)],
-        label: "pop",
-        message: StashPop,
+        keys: &[KeyBind::plain(Esc), KeyBind::plain(Char('q'))],
+        label: "close",
+        message: CloseOverlay,
         show_in_hint: true,
     },
+];
+
+static WORKTREE_LIST: &[Binding] = &[
     Binding {
-        keys: &[KeyBind::plain(Char('a'))],
-        label: "apply",
-        message: StashApply,
-        show_in_hint: true,
+        keys: &[KeyBind::plain(Down)],
+        label: "navigate",
+        message: MoveDown,
+        show_in_hint: false,
     },
     Binding {
-        keys: &[KeyBind::plain(Char('d'))],
-        label: "drop",
-        message: StashDrop,
+        keys: &[KeyBind::plain(Up)],
+        label: "navigate",
+        message: MoveUp,
+        show_in_hint: false,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Enter)],
+        label: "view",
+        message: SwitchWorktree,
         show_in_hint: true,
     },
     Binding {
@@ -446,18 +333,6 @@ static BRANCH_LIST: &[Binding] = &[
         label: "navigate",
         message: MoveUp,
         show_in_hint: false,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Enter)],
-        label: "checkout",
-        message: CheckoutBranch,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Char('n'))],
-        label: "new",
-        message: StartCreateBranch,
-        show_in_hint: true,
     },
     Binding {
         keys: &[KeyBind::plain(Esc), KeyBind::plain(Char('q'))],
@@ -512,114 +387,25 @@ static COMMIT_DETAIL: &[Binding] = &[
     },
 ];
 
-static REBASE: &[Binding] = &[
-    Binding {
-        keys: &[KeyBind::shift(Down)],
-        label: "reorder",
-        message: RebaseMoveDown,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::shift(Up)],
-        label: "reorder",
-        message: RebaseMoveUp,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Down)],
-        label: "navigate",
-        message: MoveDown,
-        show_in_hint: false,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Up)],
-        label: "navigate",
-        message: MoveUp,
-        show_in_hint: false,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Char(' ')), KeyBind::plain(Char('c'))],
-        label: "cycle",
-        message: RebaseCycleAction,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Enter)],
-        label: "execute",
-        message: RebaseExecute,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Esc), KeyBind::plain(Char('q'))],
-        label: "cancel",
-        message: CloseOverlay,
-        show_in_hint: true,
-    },
-];
-
-// DirtyCheckout is handled separately due to conditional 's' key.
-static DIRTY_CHECKOUT_BASE: &[Binding] = &[
-    Binding {
-        keys: &[KeyBind::plain(Char('d'))],
-        label: "discard & switch",
-        message: DirtyCheckoutDiscard,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[
-            KeyBind::plain(Esc),
-            KeyBind::plain(Char('c')),
-            KeyBind::plain(Char('q')),
-        ],
-        label: "cancel",
-        message: CloseOverlay,
-        show_in_hint: true,
-    },
-];
-
-static DIRTY_CHECKOUT_STASH: Binding = Binding {
-    keys: &[KeyBind::plain(Char('s'))],
-    label: "stash & switch",
-    message: DirtyCheckoutStash,
-    show_in_hint: true,
-};
-
 // ── Resolve ──────────────────────────────────────────────────────────────────
 
 fn bindings_for(ctx: InputContext) -> &'static [Binding] {
     match ctx {
         InputContext::FileList => FILE_LIST,
-        InputContext::DiffHunkNav => DIFF_HUNK_NAV,
-        InputContext::DiffLineNav => DIFF_LINE_NAV,
+        InputContext::DiffView => DIFF_VIEW,
         InputContext::ConflictNav => CONFLICT_NAV,
-        InputContext::Confirm => CONFIRM,
-        InputContext::CommitInput => COMMIT_INPUT,
         InputContext::GitLog => GIT_LOG,
         InputContext::StashList => STASH_LIST,
+        InputContext::WorktreeList => WORKTREE_LIST,
         InputContext::BranchList => BRANCH_LIST,
         InputContext::CommitDetail => COMMIT_DETAIL,
-        InputContext::Rebase => REBASE,
     }
-}
-
-fn is_overlay(ctx: InputContext) -> bool {
-    matches!(
-        ctx,
-        InputContext::Confirm
-            | InputContext::CommitInput
-            | InputContext::GitLog
-            | InputContext::StashList
-            | InputContext::BranchList
-            | InputContext::CommitDetail
-            | InputContext::Rebase
-    )
 }
 
 /// Resolve a key event to a message given the current context.
 pub fn resolve(ctx: InputContext, key: KeyEvent) -> Option<Message> {
-    // Global Ctrl+C → Quit (non-overlay contexts only)
-    if !is_overlay(ctx) && key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c')
-    {
+    // Global Ctrl+C → Quit
+    if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c') {
         return Some(Message::Quit);
     }
 
@@ -633,57 +419,11 @@ pub fn resolve(ctx: InputContext, key: KeyEvent) -> Option<Message> {
     None
 }
 
-/// Resolve keys for the DirtyCheckout overlay (conditional 's' key).
-pub fn resolve_dirty_checkout(key: KeyEvent, has_conflicts: bool) -> Option<Message> {
-    if !has_conflicts && DIRTY_CHECKOUT_STASH.matches(&key) {
-        return Some(DIRTY_CHECKOUT_STASH.message);
-    }
-    for binding in DIRTY_CHECKOUT_BASE {
-        if binding.matches(&key) {
-            return Some(binding.message);
-        }
-    }
-    None
-}
-
 // ── Hint lines ───────────────────────────────────────────────────────────────
 
 /// Build a hint line from the binding table for a given context.
 pub fn hint_line(ctx: InputContext, theme: &Theme) -> Line<'static> {
     Line::from(hint_spans(bindings_for(ctx), theme))
-}
-
-/// Build a hint line for the DirtyCheckout overlay.
-pub fn dirty_checkout_hint_line(has_conflicts: bool, theme: &Theme) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-
-    if has_conflicts {
-        lines.push(Line::from(Span::styled(
-            " Stash unavailable (unmerged files)",
-            Style::default().fg(theme.fg_dim),
-        )));
-    } else {
-        lines.push(Line::from(hint_entry_spans(&DIRTY_CHECKOUT_STASH, theme)));
-    }
-
-    for binding in DIRTY_CHECKOUT_BASE {
-        if binding.show_in_hint {
-            lines.push(Line::from(hint_entry_spans(binding, theme)));
-        }
-    }
-
-    lines
-}
-
-/// Format a single binding as " [key] label" spans (for vertical hint lists like DirtyCheckout/Confirm).
-fn hint_entry_spans(binding: &Binding, theme: &Theme) -> Vec<Span<'static>> {
-    vec![
-        Span::styled(
-            format!(" [{}] ", display_keys(binding.keys)),
-            Style::default().fg(theme.yellow),
-        ),
-        Span::styled(binding.label.to_string(), Style::default().fg(theme.fg_dim)),
-    ]
 }
 
 /// Build hint spans from a binding slice, merging entries with the same label.
@@ -733,56 +473,40 @@ mod tests {
         KeyEvent::new(code, modifiers)
     }
 
+    const ALL_CONTEXTS: &[InputContext] = &[
+        InputContext::FileList,
+        InputContext::DiffView,
+        InputContext::ConflictNav,
+        InputContext::GitLog,
+        InputContext::StashList,
+        InputContext::WorktreeList,
+        InputContext::BranchList,
+        InputContext::CommitDetail,
+    ];
+
     // ── Global keys ──
 
     #[test]
     fn test_ctrl_c_quits_in_all_contexts() {
         let ctrl_c = key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert!(matches!(
-            resolve(InputContext::FileList, ctrl_c),
-            Some(Message::Quit)
-        ));
-        assert!(matches!(
-            resolve(InputContext::DiffHunkNav, ctrl_c),
-            Some(Message::Quit)
-        ));
-        assert!(matches!(
-            resolve(InputContext::DiffLineNav, ctrl_c),
-            Some(Message::Quit)
-        ));
+        for &ctx in ALL_CONTEXTS {
+            assert!(
+                matches!(resolve(ctx, ctrl_c), Some(Message::Quit)),
+                "Ctrl+C should quit in {ctx:?}"
+            );
+        }
     }
 
     #[test]
-    fn test_ctrl_c_does_not_quit_overlays() {
-        let ctrl_c = key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        // Confirm overlay: Ctrl+C is not bound
-        assert!(resolve(InputContext::Confirm, ctrl_c).is_none());
-        // CommitInput: Ctrl+C → CloseOverlay
-        assert!(matches!(
-            resolve(InputContext::CommitInput, ctrl_c),
-            Some(Message::CloseOverlay)
-        ));
-    }
-
-    #[test]
-    fn test_q_quits_in_filelist_and_hunknav() {
+    fn test_q_quits_in_filelist_and_diff() {
         let q = key(KeyCode::Char('q'));
         assert!(matches!(
             resolve(InputContext::FileList, q),
             Some(Message::Quit)
         ));
         assert!(matches!(
-            resolve(InputContext::DiffHunkNav, q),
+            resolve(InputContext::DiffView, q),
             Some(Message::Quit)
-        ));
-    }
-
-    #[test]
-    fn test_q_exits_line_mode() {
-        let q = key(KeyCode::Char('q'));
-        assert!(matches!(
-            resolve(InputContext::DiffLineNav, q),
-            Some(Message::ExitLineMode)
         ));
     }
 
@@ -796,15 +520,62 @@ mod tests {
     }
 
     #[test]
-    fn test_filelist_arrow_down_moves_down() {
+    fn test_tab_is_not_bound() {
+        assert!(resolve(InputContext::FileList, key(KeyCode::Tab)).is_none());
+        assert!(resolve(InputContext::DiffView, key(KeyCode::Tab)).is_none());
+    }
+
+    #[test]
+    fn test_space_opens_which_key() {
+        for ctx in [
+            InputContext::FileList,
+            InputContext::DiffView,
+            InputContext::ConflictNav,
+        ] {
+            assert!(
+                matches!(
+                    resolve(ctx, key(KeyCode::Char(' '))),
+                    Some(Message::OpenWhichKey)
+                ),
+                "Space should open which-key in {ctx:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_former_write_keys_are_unbound() {
+        // Keys that used to stage, discard, pop, drop, checkout, create, or
+        // rebase must not resolve to anything in a read-only viewer.
+        let cases = [
+            (InputContext::FileList, 's'),
+            (InputContext::FileList, 'd'),
+            (InputContext::FileList, 'u'),
+            (InputContext::DiffView, 's'),
+            (InputContext::DiffView, 'i'),
+            (InputContext::GitLog, 'r'),
+            (InputContext::StashList, 'p'),
+            (InputContext::StashList, 'a'),
+            (InputContext::StashList, 'd'),
+            (InputContext::BranchList, 'n'),
+        ];
+        for (ctx, c) in cases {
+            assert!(
+                resolve(ctx, key(KeyCode::Char(c))).is_none(),
+                "'{c}' should be unbound in {ctx:?}"
+            );
+        }
+        assert!(resolve(InputContext::StashList, key(KeyCode::Enter)).is_none());
+        assert!(resolve(InputContext::BranchList, key(KeyCode::Enter)).is_none());
+    }
+
+    // ── FileList context ──
+
+    #[test]
+    fn test_filelist_arrows_navigate() {
         assert!(matches!(
             resolve(InputContext::FileList, key(KeyCode::Down)),
             Some(Message::MoveDown)
         ));
-    }
-
-    #[test]
-    fn test_filelist_arrow_up_moves_up() {
         assert!(matches!(
             resolve(InputContext::FileList, key(KeyCode::Up)),
             Some(Message::MoveUp)
@@ -812,105 +583,11 @@ mod tests {
     }
 
     #[test]
-    fn test_tab_is_not_bound() {
-        assert!(resolve(InputContext::FileList, key(KeyCode::Tab)).is_none());
-        assert!(resolve(InputContext::DiffHunkNav, key(KeyCode::Tab)).is_none());
-    }
-
-    #[test]
-    fn test_space_opens_which_key() {
-        assert!(matches!(
-            resolve(InputContext::FileList, key(KeyCode::Char(' '))),
-            Some(Message::OpenWhichKey)
-        ));
-        assert!(matches!(
-            resolve(InputContext::DiffHunkNav, key(KeyCode::Char(' '))),
-            Some(Message::OpenWhichKey)
-        ));
-    }
-
-    // ── Diff arrow keys: plain=hunk, shift=scroll ──
-
-    #[test]
-    fn test_diff_hunk_arrow_down_next_hunk() {
-        assert!(matches!(
-            resolve(InputContext::DiffHunkNav, key(KeyCode::Down)),
-            Some(Message::NextHunk)
-        ));
-    }
-
-    #[test]
-    fn test_diff_hunk_arrow_up_prev_hunk() {
-        assert!(matches!(
-            resolve(InputContext::DiffHunkNav, key(KeyCode::Up)),
-            Some(Message::PrevHunk)
-        ));
-    }
-
-    #[test]
-    fn test_diff_hunk_shift_down_scrolls() {
-        let shift_down = key_mod(KeyCode::Down, KeyModifiers::SHIFT);
-        assert!(matches!(
-            resolve(InputContext::DiffHunkNav, shift_down),
-            Some(Message::MoveDown)
-        ));
-    }
-
-    #[test]
-    fn test_diff_hunk_shift_up_scrolls() {
-        let shift_up = key_mod(KeyCode::Up, KeyModifiers::SHIFT);
-        assert!(matches!(
-            resolve(InputContext::DiffHunkNav, shift_up),
-            Some(Message::MoveUp)
-        ));
-    }
-
-    #[test]
-    fn test_diff_line_arrow_down_moves_down() {
-        assert!(matches!(
-            resolve(InputContext::DiffLineNav, key(KeyCode::Down)),
-            Some(Message::MoveDown)
-        ));
-    }
-
-    #[test]
-    fn test_diff_line_arrow_up_moves_up() {
-        assert!(matches!(
-            resolve(InputContext::DiffLineNav, key(KeyCode::Up)),
-            Some(Message::MoveUp)
-        ));
-    }
-
-    #[test]
-    fn test_diff_line_shift_down_next_hunk() {
-        let shift_down = key_mod(KeyCode::Down, KeyModifiers::SHIFT);
-        assert!(matches!(
-            resolve(InputContext::DiffLineNav, shift_down),
-            Some(Message::NextHunk)
-        ));
-    }
-
-    #[test]
-    fn test_diff_line_shift_up_prev_hunk() {
-        let shift_up = key_mod(KeyCode::Up, KeyModifiers::SHIFT);
-        assert!(matches!(
-            resolve(InputContext::DiffLineNav, shift_up),
-            Some(Message::PrevHunk)
-        ));
-    }
-
-    // ── FileList context ──
-
-    #[test]
-    fn test_filelist_enter_switches_panel() {
+    fn test_filelist_enter_and_right_switch_panel() {
         assert!(matches!(
             resolve(InputContext::FileList, key(KeyCode::Enter)),
             Some(Message::SwitchPanel)
         ));
-    }
-
-    #[test]
-    fn test_filelist_right_switches_panel() {
         assert!(matches!(
             resolve(InputContext::FileList, key(KeyCode::Right)),
             Some(Message::SwitchPanel)
@@ -930,132 +607,63 @@ mod tests {
         assert!(resolve(InputContext::FileList, key(KeyCode::Char('z'))).is_none());
     }
 
-    // ── DiffHunkNav context ──
+    // ── DiffView context: plain arrows = hunks, shift = scroll ──
 
     #[test]
-    fn test_hunknav_left_switches_panel() {
+    fn test_diff_arrows_jump_hunks() {
         assert!(matches!(
-            resolve(InputContext::DiffHunkNav, key(KeyCode::Left)),
+            resolve(InputContext::DiffView, key(KeyCode::Down)),
+            Some(Message::NextHunk)
+        ));
+        assert!(matches!(
+            resolve(InputContext::DiffView, key(KeyCode::Up)),
+            Some(Message::PrevHunk)
+        ));
+    }
+
+    #[test]
+    fn test_diff_shift_arrows_scroll() {
+        let cases = [
+            (KeyCode::Down, "MoveDown"),
+            (KeyCode::Up, "MoveUp"),
+            (KeyCode::Left, "ScrollLeft"),
+            (KeyCode::Right, "ScrollRight"),
+        ];
+        for (code, expected) in cases {
+            let msg = resolve(InputContext::DiffView, key_mod(code, KeyModifiers::SHIFT));
+            assert_eq!(format!("{msg:?}"), format!("Some({expected})"));
+        }
+    }
+
+    #[test]
+    fn test_diff_left_returns_to_files() {
+        assert!(matches!(
+            resolve(InputContext::DiffView, key(KeyCode::Left)),
             Some(Message::SwitchPanel)
         ));
     }
 
     #[test]
-    fn test_hunknav_enter_enters_line_mode() {
-        assert!(matches!(
-            resolve(InputContext::DiffHunkNav, key(KeyCode::Enter)),
-            Some(Message::EnterLineMode)
-        ));
-    }
-
-    #[test]
-    fn test_hunknav_right_enters_line_mode() {
-        assert!(matches!(
-            resolve(InputContext::DiffHunkNav, key(KeyCode::Right)),
-            Some(Message::EnterLineMode)
-        ));
-    }
-
-    // ── DiffLineNav context ──
-
-    #[test]
-    fn test_linenav_enter_toggles_line() {
-        assert!(matches!(
-            resolve(InputContext::DiffLineNav, key(KeyCode::Enter)),
-            Some(Message::ToggleLine)
-        ));
-    }
-
-    #[test]
-    fn test_linenav_right_toggles_line() {
-        assert!(matches!(
-            resolve(InputContext::DiffLineNav, key(KeyCode::Right)),
-            Some(Message::ToggleLine)
-        ));
-    }
-
-    #[test]
-    fn test_linenav_esc_exits_line_mode() {
-        assert!(matches!(
-            resolve(InputContext::DiffLineNav, key(KeyCode::Esc)),
-            Some(Message::ExitLineMode)
-        ));
-    }
-
-    #[test]
-    fn test_linenav_left_exits_line_mode() {
-        assert!(matches!(
-            resolve(InputContext::DiffLineNav, key(KeyCode::Left)),
-            Some(Message::ExitLineMode)
-        ));
+    fn test_diff_enter_and_right_are_unbound() {
+        assert!(resolve(InputContext::DiffView, key(KeyCode::Enter)).is_none());
+        assert!(resolve(InputContext::DiffView, key(KeyCode::Right)).is_none());
     }
 
     // ── ConflictNav context ──
 
     #[test]
-    fn test_conflictnav_left_closes() {
+    fn test_conflictnav_left_and_esc_close() {
         assert!(matches!(
             resolve(InputContext::ConflictNav, key(KeyCode::Left)),
             Some(Message::CloseConflict)
         ));
-    }
-
-    #[test]
-    fn test_conflictnav_esc_closes() {
         assert!(matches!(
             resolve(InputContext::ConflictNav, key(KeyCode::Esc)),
             Some(Message::CloseConflict)
         ));
     }
 
-    #[test]
-    fn test_conflictnav_space_opens_which_key() {
-        assert!(matches!(
-            resolve(InputContext::ConflictNav, key(KeyCode::Char(' '))),
-            Some(Message::OpenWhichKey)
-        ));
-    }
-
     // ── Overlay contexts ──
-
-    #[test]
-    fn test_confirm_yes() {
-        assert!(matches!(
-            resolve(InputContext::Confirm, key(KeyCode::Char('y'))),
-            Some(Message::ConfirmAction)
-        ));
-        assert!(matches!(
-            resolve(InputContext::Confirm, key(KeyCode::Enter)),
-            Some(Message::ConfirmAction)
-        ));
-    }
-
-    #[test]
-    fn test_confirm_no() {
-        assert!(matches!(
-            resolve(InputContext::Confirm, key(KeyCode::Char('n'))),
-            Some(Message::CloseOverlay)
-        ));
-        assert!(matches!(
-            resolve(InputContext::Confirm, key(KeyCode::Esc)),
-            Some(Message::CloseOverlay)
-        ));
-    }
-
-    #[test]
-    fn test_commit_input_ctrl_s_confirms() {
-        let ctrl_s = key_mod(KeyCode::Char('s'), KeyModifiers::CONTROL);
-        assert!(matches!(
-            resolve(InputContext::CommitInput, ctrl_s),
-            Some(Message::ConfirmCommit)
-        ));
-    }
-
-    #[test]
-    fn test_commit_input_text_keys_return_none() {
-        assert!(resolve(InputContext::CommitInput, key(KeyCode::Char('a'))).is_none());
-        assert!(resolve(InputContext::CommitInput, key(KeyCode::Enter)).is_none());
-    }
 
     #[test]
     fn test_git_log_bindings() {
@@ -1067,41 +675,31 @@ mod tests {
             resolve(InputContext::GitLog, key(KeyCode::Enter)),
             Some(Message::ViewCommitDetail)
         ));
-        assert!(matches!(
-            resolve(InputContext::GitLog, key(KeyCode::Char('r'))),
-            Some(Message::StartRebase)
-        ));
     }
 
     #[test]
-    fn test_stash_list_bindings() {
-        assert!(matches!(
-            resolve(InputContext::StashList, key(KeyCode::Char('p'))),
-            Some(Message::StashPop)
-        ));
-        assert!(matches!(
-            resolve(InputContext::StashList, key(KeyCode::Char('a'))),
-            Some(Message::StashApply)
-        ));
+    fn test_browsers_close_on_esc_and_q() {
+        for ctx in [
+            InputContext::GitLog,
+            InputContext::StashList,
+            InputContext::WorktreeList,
+            InputContext::BranchList,
+            InputContext::CommitDetail,
+        ] {
+            for code in [KeyCode::Esc, KeyCode::Char('q')] {
+                assert!(
+                    matches!(resolve(ctx, key(code)), Some(Message::CloseOverlay)),
+                    "{code:?} should close {ctx:?}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn test_branch_list_bindings() {
+    fn test_worktree_list_enter_switches() {
         assert!(matches!(
-            resolve(InputContext::BranchList, key(KeyCode::Enter)),
-            Some(Message::CheckoutBranch)
-        ));
-        assert!(matches!(
-            resolve(InputContext::BranchList, key(KeyCode::Char('n'))),
-            Some(Message::StartCreateBranch)
-        ));
-    }
-
-    #[test]
-    fn test_rebase_space_cycles_action() {
-        assert!(matches!(
-            resolve(InputContext::Rebase, key(KeyCode::Char(' '))),
-            Some(Message::RebaseCycleAction)
+            resolve(InputContext::WorktreeList, key(KeyCode::Enter)),
+            Some(Message::SwitchWorktree)
         ));
     }
 
@@ -1115,28 +713,6 @@ mod tests {
         assert!(matches!(
             resolve(InputContext::CommitDetail, key(KeyCode::Down)),
             Some(Message::NextHunkCommitDetail)
-        ));
-    }
-
-    #[test]
-    fn test_dirty_checkout_stash() {
-        assert!(matches!(
-            resolve_dirty_checkout(key(KeyCode::Char('s')), false),
-            Some(Message::DirtyCheckoutStash)
-        ));
-        // With conflicts, 's' is not available
-        assert!(resolve_dirty_checkout(key(KeyCode::Char('s')), true).is_none());
-    }
-
-    #[test]
-    fn test_dirty_checkout_discard() {
-        assert!(matches!(
-            resolve_dirty_checkout(key(KeyCode::Char('d')), false),
-            Some(Message::DirtyCheckoutDiscard)
-        ));
-        assert!(matches!(
-            resolve_dirty_checkout(key(KeyCode::Char('d')), true),
-            Some(Message::DirtyCheckoutDiscard)
         ));
     }
 }

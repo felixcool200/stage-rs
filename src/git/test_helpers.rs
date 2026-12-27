@@ -55,6 +55,27 @@ impl TestRepo {
             .unwrap();
     }
 
+    /// Stash all changes, including untracked files, under `message`.
+    ///
+    /// Prefer untracked files as stash content: libgit2 can record an empty
+    /// stash when a tracked file is written and stashed within the same
+    /// mtime second.
+    pub fn stash(&mut self, message: &str) {
+        let sig = Signature::now("Test User", "test@example.com").unwrap();
+        self.repo
+            .stash_save(&sig, message, Some(git2::StashFlags::INCLUDE_UNTRACKED))
+            .unwrap();
+    }
+
+    /// Add a linked worktree on a new branch called `name`, outside the main
+    /// workdir. Keep the returned TempDir alive while the worktree is in use.
+    pub fn add_worktree(&self, name: &str) -> (TempDir, PathBuf) {
+        let parent = TempDir::new().expect("create temp dir");
+        let path = parent.path().join(name);
+        self.repo.worktree(name, &path, None).expect("add worktree");
+        (parent, path)
+    }
+
     pub fn workdir(&self) -> PathBuf {
         self.repo.workdir().expect("not bare").to_path_buf()
     }

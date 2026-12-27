@@ -6,7 +6,6 @@ mod git;
 mod keymap;
 mod overlays;
 mod syntax;
-mod text_input;
 mod theme;
 mod ui;
 
@@ -24,7 +23,7 @@ fn main() -> Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "--help" | "-h" => {
-                println!("stage-rs - TUI git client with side-by-side diff view");
+                println!("stage-rs - read-only git viewer with side-by-side diffs");
                 println!();
                 println!("USAGE: stage-rs [PATH]");
                 println!();
@@ -86,26 +85,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
         }
         terminal.draw(|frame| ui::render(app, frame))?;
 
-        let branch_creating = matches!(
-            app.overlay,
-            Overlay::BranchList {
-                creating: Some(_),
-                ..
-            }
-        );
-        if app.pending_editor.is_some() {
-            spawn_editor(terminal, app)?;
-        } else if app.pending_terminal_cmd.is_some() {
-            run_terminal_cmd(terminal, app)?;
-        } else if matches!(app.overlay, Overlay::CommitInput { .. }) {
-            if let Some(msg) = poll_with_text_input(app)? {
-                app.update(msg)?;
-            }
-        } else if branch_creating {
-            if let Some(msg) = poll_branch_create(app)? {
-                app.update(msg)?;
-            }
-        } else if app.file_filter.is_some() {
+        if app.file_filter.is_some() {
             if let Some(msg) = poll_with_filter(app)? {
                 app.update(msg)?;
             }
@@ -121,78 +101,6 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
             break;
         }
     }
-    Ok(())
-}
-
-fn run_with_suspended_tui(
-    terminal: &mut ratatui::DefaultTerminal,
-    command: &mut std::process::Command,
-) -> Result<std::process::ExitStatus> {
-    ratatui::restore();
-    let status = command
-        .stdin(std::process::Stdio::inherit())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .status();
-    *terminal = ratatui::init();
-    status.map_err(Into::into)
-}
-
-fn spawn_editor(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
-    let req = app.pending_editor.take().unwrap();
-    let workdir = app.repo.workdir().to_path_buf();
-    let full_path = workdir.join(&req.file_path);
-
-    let editor = std::env::var("VISUAL")
-        .or_else(|_| std::env::var("EDITOR"))
-        .unwrap_or_else(|_| "vi".into());
-
-    let mut cmd = std::process::Command::new("sh");
-    cmd.arg("-c").arg(format!(
-        "{} +{} '{}'",
-        editor,
-        req.line_number,
-        full_path.display()
-    ));
-
-    match run_with_suspended_tui(terminal, &mut cmd) {
-        Ok(s) if s.success() => {
-            app.status_message = Some(format!("Editor closed: {}", req.file_path));
-        }
-        Ok(s) => {
-            app.status_message = Some(format!(
-                "Editor exited with code {}",
-                s.code().unwrap_or(-1)
-            ));
-        }
-        Err(e) => {
-            app.status_message = Some(format!("Failed to launch '{}': {}", editor, e));
-        }
-    }
-
-    app.update(app::Message::Refresh)?;
-    Ok(())
-}
-
-fn run_terminal_cmd(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
-    let cmd = app.pending_terminal_cmd.take().unwrap();
-
-    let mut command = std::process::Command::new(&cmd.program);
-    command.args(&cmd.args).current_dir(&cmd.workdir);
-
-    match run_with_suspended_tui(terminal, &mut command) {
-        Ok(s) if s.success() => {
-            app.status_message = Some(cmd.success_msg);
-        }
-        Ok(_) => {
-            app.status_message = Some(format!("{} failed", cmd.program));
-        }
-        Err(e) => {
-            app.status_message = Some(format!("Failed to run {}: {e}", cmd.program));
-        }
-    }
-
-    app.update(app::Message::Refresh)?;
     Ok(())
 }
 
@@ -223,52 +131,6 @@ fn poll_which_key(app: &mut App) -> Result<Option<app::Message>> {
     }
 
     // Any non-matching key (including Esc) closes the popup
-    Ok(None)
-}
-
-fn poll_branch_create(app: &mut App) -> Result<Option<app::Message>> {
-    let Some(key) = poll_key()? else {
-        return Ok(None);
-    };
-
-    use crossterm::event::{KeyCode, KeyModifiers};
-    match (key.modifiers, key.code) {
-        (_, KeyCode::Esc) => {
-            if let Overlay::BranchList {
-                ref mut creating, ..
-            } = app.overlay
-            {
-                *creating = None;
-            }
-        }
-        (_, KeyCode::Enter) => {
-            return Ok(Some(app::Message::ConfirmCreateBranch));
-        }
-        (_, KeyCode::Backspace) => {
-            if let Overlay::BranchList {
-                creating: Some(ref mut name),
-                ..
-            } = app.overlay
-            {
-                name.pop();
-            }
-        }
-        (_, KeyCode::Char(ch))
-            if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
-        {
-            if let Overlay::BranchList {
-                creating: Some(ref mut name),
-                ..
-            } = app.overlay
-            {
-                name.push(ch);
-            }
-        }
-        (KeyModifiers::CONTROL, KeyCode::Char('c')) => {
-            return Ok(Some(app::Message::Quit));
-        }
-        _ => {}
-    }
     Ok(None)
 }
 
@@ -314,23 +176,5 @@ fn poll_with_filter(app: &mut App) -> Result<Option<app::Message>> {
         app.selected_index = *idx;
         app.header_selected = false;
     }
-    Ok(None)
-}
-
-fn poll_with_text_input(app: &mut App) -> Result<Option<app::Message>> {
-    let Some(key) = poll_key()? else {
-        return Ok(None);
-    };
-
-    // First try the overlay handler for control keys
-    if let Some(msg) = event::poll_event_overlay_only(key) {
-        return Ok(Some(msg));
-    }
-
-    // Otherwise, apply as text input
-    if let Overlay::CommitInput { ref mut input, .. } = app.overlay {
-        event::apply_text_input_key(input, key.modifiers, key.code);
-    }
-
     Ok(None)
 }

@@ -15,7 +15,6 @@ stage-rs is made for watching an AI agent work: the agent stages, commits, and r
 - **Worktree switcher** — jump between the main worktree and every linked one
 - **Git log** with full side-by-side commit diffs
 - **Git blame** annotations inline with diffs
-- **Clipboard yank** — copy file names, hunks, or commit hashes
 - **File search/filter** with `/`
 - **Context-sensitive commands** via Space (which-key style popup)
 

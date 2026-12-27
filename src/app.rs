@@ -177,7 +177,6 @@ pub enum Message {
     Refresh,
     AutoRefresh,
     ToggleBlame,
-    YankToClipboard,
     // Filter
     StartFilter,
     ClearFilter,
@@ -207,6 +206,7 @@ pub enum Message {
     DeleteComment,
     CopyReviewPrompt,
     OpenPromptHistory,
+    CopySavedPrompt,
     MarkWorked,
     MarkDidNotWork,
     // Theme
@@ -296,25 +296,12 @@ impl App {
                     message: Refresh,
                 });
             }
-            Panel::FileList => {
-                if self.selected_file_entry().is_some() {
-                    entries.push(WhichKeyEntry {
-                        key: 'y',
-                        label: "yank name",
-                        message: YankToClipboard,
-                    });
-                }
-            }
+            Panel::FileList => {}
             Panel::DiffView => {
                 entries.push(WhichKeyEntry {
                     key: 'B',
                     label: "blame",
                     message: ToggleBlame,
-                });
-                entries.push(WhichKeyEntry {
-                    key: 'y',
-                    label: "yank hunk",
-                    message: YankToClipboard,
                 });
                 entries.push(WhichKeyEntry {
                     key: 'r',
@@ -374,9 +361,8 @@ impl App {
                 }
             }
 
-            // ── Blame / yank ─────────────────────────────────────────────
+            // ── Blame ────────────────────────────────────────────────────
             Message::ToggleBlame => self.handle_toggle_blame(),
-            Message::YankToClipboard => self.handle_yank(),
 
             // ── Filter ───────────────────────────────────────────────────
             Message::StartFilter => self.file_filter = Some(String::new()),
@@ -410,6 +396,7 @@ impl App {
             Message::DeleteComment => self.handle_delete_comment(),
             Message::CopyReviewPrompt => self.handle_copy_review_prompt(),
             Message::OpenPromptHistory => self.handle_open_prompt_history(),
+            Message::CopySavedPrompt => self.handle_copy_saved_prompt(),
             Message::MarkWorked => self.handle_mark_prompt(prompt_history::WORKED),
             Message::MarkDidNotWork => self.handle_mark_prompt(prompt_history::DID_NOT_WORK),
         }
@@ -534,7 +521,7 @@ impl App {
         Ok(())
     }
 
-    // ── Blame / yank handlers ────────────────────────────────────────────────
+    // ── Blame handlers ───────────────────────────────────────────────────────
 
     fn handle_toggle_blame(&mut self) {
         if self.show_blame {
@@ -569,20 +556,6 @@ impl App {
                 None
             }
         };
-    }
-
-    fn handle_yank(&mut self) {
-        if let Some(text) = self.get_yank_text() {
-            match (self.clipboard)(&text) {
-                Ok(()) => {
-                    let preview: String = text.chars().take(40).collect();
-                    self.status_message = Some(format!("Yanked: {preview}"));
-                }
-                Err(e) => {
-                    self.status_message = Some(format!("Clipboard error: {e}"));
-                }
-            }
-        }
     }
 
     // ── Review handlers ──────────────────────────────────────────────────────
@@ -924,6 +897,18 @@ impl App {
             Ok(Some(state)) => self.overlay = Overlay::PromptHistory(state),
             Ok(None) => self.status_message = Some("No prompts sent yet".into()),
             Err(e) => self.status_message = Some(format!("Cannot load prompts: {e}")),
+        }
+    }
+
+    fn handle_copy_saved_prompt(&mut self) {
+        let Overlay::PromptHistory(state) = &self.overlay else {
+            return;
+        };
+        if let Some(entry) = state.selected_entry() {
+            self.status_message = Some(match (self.clipboard)(&entry.prompt) {
+                Ok(()) => "Copied the prompt again".into(),
+                Err(e) => format!("{e}. The prompt is in {}", entry.file.display()),
+            });
         }
     }
 
@@ -1328,41 +1313,6 @@ impl App {
             self.load_selected_diff()?;
         }
         Ok(())
-    }
-
-    fn get_yank_text(&self) -> Option<String> {
-        // In git log overlay, yank the selected commit hash
-        if let Overlay::GitLog {
-            entries, selected, ..
-        } = &self.overlay
-        {
-            return entries.get(*selected).map(|e| e.hash.clone());
-        }
-        if let Overlay::PromptHistory(state) = &self.overlay {
-            return state.selected_entry().map(|e| e.prompt.clone());
-        }
-        // In the diff view, yank the new side of the current hunk
-        if self.active_panel == Panel::DiffView {
-            if let Some(ds) = &self.diff_state {
-                if let Some(hunk) = ds.hunks.get(ds.current_hunk) {
-                    let lines: Vec<String> = ds.right_lines[hunk.display_start..hunk.display_end]
-                        .iter()
-                        .filter(|l| {
-                            l.kind == git::DiffLineKind::Added || l.kind == git::DiffLineKind::Equal
-                        })
-                        .map(|l| l.source().to_string())
-                        .collect();
-                    if !lines.is_empty() {
-                        return Some(lines.join("\n"));
-                    }
-                }
-            }
-        }
-        // In file list, yank the file path
-        if let Some(entry) = self.selected_file_entry() {
-            return Some(entry.path.clone());
-        }
-        None
     }
 
     /// Update current_hunk to the hunk nearest the top visible area during scroll.
@@ -1919,15 +1869,6 @@ mod tests {
     }
 
     #[test]
-    fn test_yank_hunk_keeps_tabs() {
-        let tr = TestRepo::with_initial_commit();
-        tr.write_file("Makefile", "all:\n\tcargo build\n");
-        let mut app = App::new(&tr.path_str()).unwrap();
-        app.update(Message::SwitchPanel).unwrap();
-        assert_eq!(app.get_yank_text().unwrap(), "all:\n\tcargo build");
-    }
-
-    #[test]
     fn test_filtering_loads_the_matching_diff() {
         let tr = TestRepo::with_initial_commit();
         tr.write_file("first.txt", "first\n");
@@ -2023,6 +1964,11 @@ mod tests {
 
     // ── Review ──
 
+    thread_local! {
+        /// What the last `review_app` on this test's thread copied
+        static COPIED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+
     fn no_clipboard(_: &str) -> Result<()> {
         Err(color_eyre::eyre::eyre!("No clipboard tool found"))
     }
@@ -2031,7 +1977,10 @@ mod tests {
     fn review_app(path: &str, data: &tempfile::TempDir) -> App {
         let mut app = App::new(path).unwrap();
         app.store = Store::at(data.path().to_path_buf());
-        app.clipboard = |_| Ok(());
+        app.clipboard = |text| {
+            COPIED.set(text.into());
+            Ok(())
+        };
         app.load_comments();
         app
     }
@@ -2093,7 +2042,9 @@ mod tests {
         assert!(saved.prompt.contains("Why uppercase?") && saved.prompt.contains("Keep this."));
         assert_eq!(saved.get("comments"), "2");
         assert_eq!(saved.get("result"), "worked");
-        assert_eq!(app.get_yank_text().unwrap(), saved.prompt);
+        assert_eq!(COPIED.take(), saved.prompt);
+        app.update(CopySavedPrompt).unwrap();
+        assert_eq!(COPIED.take(), saved.prompt, "copied again");
 
         update_all(&mut app, &[MarkWorked]);
         assert_eq!(app.store.prompts().unwrap()[0].get("result"), "");

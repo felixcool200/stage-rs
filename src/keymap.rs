@@ -242,12 +242,6 @@ static GIT_LOG: &[Binding] = &[
         show_in_hint: false,
     },
     Binding {
-        keys: &[KeyBind::plain(Char('y'))],
-        label: "yank hash",
-        message: YankToClipboard,
-        show_in_hint: true,
-    },
-    Binding {
         keys: &[KeyBind::plain(Enter)],
         label: "view",
         message: ViewCommitDetail,
@@ -449,7 +443,7 @@ static PROMPT_HISTORY: &[Binding] = &[
     Binding {
         keys: &[KeyBind::plain(Char('y'))],
         label: "copy again",
-        message: YankToClipboard,
+        message: CopySavedPrompt,
         show_in_hint: true,
     },
     Binding {
@@ -730,10 +724,6 @@ mod tests {
 
     #[test]
     fn test_git_log_bindings() {
-        assert!(matches!(
-            resolve(InputContext::GitLog, key(KeyCode::Char('y'))),
-            Some(Message::YankToClipboard)
-        ));
         assert!(matches!(
             resolve(InputContext::GitLog, key(KeyCode::Enter)),
             Some(Message::ViewCommitDetail)

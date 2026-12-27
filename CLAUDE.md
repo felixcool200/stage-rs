@@ -59,7 +59,7 @@ The viewer only learns about changes by polling: auto-refresh runs every 2 sec, 
 
 ### Clipboard
 
-Yank operations pipe text to system clipboard tools (`wl-copy`, `xclip`, or `xsel`) — no clipboard library dependency.
+Prompts are copied by piping them to system clipboard tools (`wl-copy`, `xclip`, or `xsel`) — no clipboard library dependency.
 
 ## Dependencies
 

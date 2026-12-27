@@ -1,6 +1,5 @@
 mod diff;
 mod log;
-mod refs;
 mod status;
 #[cfg(test)]
 pub(crate) mod test_helpers;
@@ -13,7 +12,6 @@ use std::path::Path;
 pub use diff::{compute_diff, DiffLine, DiffLineKind, Hunk};
 pub(crate) use log::format_timestamp;
 pub use log::{BlameLine, CommitDiffResult, LogEntry};
-pub use refs::BranchEntry;
 pub use status::{ChangeKind, FileEntry, FileStatus};
 pub use worktree::WorktreeEntry;
 
@@ -80,10 +78,6 @@ impl GitRepo {
         self.repo
             .workdir()
             .expect("bare repositories not supported")
-    }
-
-    pub fn list_branches(&self) -> Result<Vec<BranchEntry>> {
-        refs::list_branches(&self.repo)
     }
 
     pub fn list_worktrees(&self) -> Result<Vec<WorktreeEntry>> {

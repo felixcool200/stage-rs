@@ -1,7 +1,5 @@
 use crate::clipboard::copy_to_clipboard;
-use crate::git::{
-    self, BlameLine, BranchEntry, DiffLine, FileEntry, FileStatus, GitRepo, Hunk, LogEntry,
-};
+use crate::git::{self, BlameLine, DiffLine, FileEntry, FileStatus, GitRepo, Hunk, LogEntry};
 use crate::keymap::InputContext;
 use crate::overlays::comment_draft::{CommentDraft, DraftAction};
 use crate::overlays::file_picker::{matches_filter, FilePickerState, PickerAction};
@@ -128,10 +126,6 @@ pub enum Overlay {
         scroll: usize,
     },
     WorktreeList(WorktreeListState),
-    BranchList {
-        entries: Vec<BranchEntry>,
-        selected: usize,
-    },
     CommitDetail {
         hash: String,
         message: String,
@@ -190,7 +184,6 @@ pub enum Message {
     ClearFilter,
     // Read-only browsers
     OpenFilePicker,
-    OpenBranchList,
     OpenWorktreeList,
     SwitchWorktree,
     OpenGitLog,
@@ -301,11 +294,6 @@ impl App {
                     message: OpenGitLog,
                 });
                 entries.push(WhichKeyEntry {
-                    key: 'b',
-                    label: "branches",
-                    message: OpenBranchList,
-                });
-                entries.push(WhichKeyEntry {
                     key: 'r',
                     label: "refresh",
                     message: Refresh,
@@ -399,7 +387,6 @@ impl App {
 
             // ── Read-only browsers ───────────────────────────────────────
             Message::OpenFilePicker => self.handle_open_file_picker(),
-            Message::OpenBranchList => self.handle_open_branch_list(),
             Message::OpenWorktreeList => self.handle_open_worktree_list(),
             Message::SwitchWorktree => self.handle_switch_worktree()?,
             Message::OpenGitLog => self.handle_open_git_log(),
@@ -953,21 +940,6 @@ impl App {
 
     // ── Browser handlers ─────────────────────────────────────────────────────
 
-    fn handle_open_branch_list(&mut self) {
-        match self.repo.list_branches() {
-            Ok(entries) => {
-                let sel = entries.iter().position(|b| b.is_current).unwrap_or(0);
-                self.overlay = Overlay::BranchList {
-                    entries,
-                    selected: sel,
-                };
-            }
-            Err(e) => {
-                self.status_message = Some(format!("Branch list failed: {e}"));
-            }
-        }
-    }
-
     fn handle_open_worktree_list(&mut self) {
         match WorktreeListState::open(&self.repo) {
             Ok(state) => self.overlay = Overlay::WorktreeList(state),
@@ -1193,8 +1165,7 @@ impl App {
                 state.move_up();
                 return Ok(());
             }
-            Overlay::BranchList { selected, .. }
-            | Overlay::CommentList { selected }
+            Overlay::CommentList { selected }
             | Overlay::PromptHistory(PromptHistoryState { selected, .. }) => {
                 if *selected > 0 {
                     *selected -= 1;
@@ -1253,12 +1224,6 @@ impl App {
             }
             Overlay::WorktreeList(state) => {
                 state.move_down();
-                return Ok(());
-            }
-            Overlay::BranchList { entries, selected } => {
-                if *selected < entries.len().saturating_sub(1) {
-                    *selected += 1;
-                }
                 return Ok(());
             }
             Overlay::CommentList { selected } => {
@@ -2058,23 +2023,6 @@ mod tests {
 
         assert!(!app.overlay.is_active());
         assert!(app.diff_state.is_some(), "view state is left alone");
-    }
-
-    #[test]
-    fn test_open_branch_list_selects_current_branch() {
-        let tr = TestRepo::with_initial_commit();
-        let head = tr.repo.head().unwrap().peel_to_commit().unwrap();
-        tr.repo.branch("aaa-sorts-first", &head, false).unwrap();
-        let mut app = App::new(&tr.path_str()).unwrap();
-
-        app.update(Message::OpenBranchList).unwrap();
-
-        match &app.overlay {
-            Overlay::BranchList { entries, selected } => {
-                assert!(entries[*selected].is_current);
-            }
-            _ => panic!("expected branch list overlay"),
-        }
     }
 
     // ── Review ──

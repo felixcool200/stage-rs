@@ -38,9 +38,6 @@ pub fn render(app: &App, frame: &mut Frame) {
         Overlay::WorktreeList(state) => {
             crate::overlays::worktree_list::render(state, theme, frame);
         }
-        Overlay::BranchList { entries, selected } => {
-            render_branch_list(frame, entries, *selected, theme);
-        }
         Overlay::CommitDetail { .. } => {
             render_commit_detail(app, frame);
         }
@@ -108,59 +105,6 @@ fn render_git_log(
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-fn render_branch_list(
-    frame: &mut Frame,
-    entries: &[crate::git::BranchEntry],
-    selected: usize,
-    theme: &Theme,
-) {
-    let area = super::centered_rect(60, 60, frame.area());
-    frame.render_widget(Clear, area);
-
-    let mut title_spans = vec![Span::from(" Branches ")];
-    title_spans.extend(keymap::hint_line(InputContext::BranchList, theme).spans);
-    title_spans.push(Span::from(" "));
-    let title = Line::from(title_spans);
-
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.green))
-        .style(Style::default().bg(theme.bg));
-
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let items: Vec<ListItem> = entries
-        .iter()
-        .map(|e| {
-            let marker = if e.is_current { "* " } else { "  " };
-            let name_color = if e.is_current {
-                theme.green
-            } else if e.is_remote {
-                theme.red
-            } else {
-                theme.fg
-            };
-            ListItem::new(Line::from(vec![
-                Span::styled(marker, Style::default().fg(theme.green)),
-                Span::styled(&e.name, Style::default().fg(name_color)),
-            ]))
-        })
-        .collect();
-
-    let list = List::new(items).highlight_style(
-        Style::default()
-            .bg(theme.fg_dim)
-            .add_modifier(Modifier::BOLD),
-    );
-
-    let mut state = ListState::default();
-    state.select(Some(selected));
-    frame.render_stateful_widget(list, inner, &mut state);
-}
-
-#[allow(clippy::too_many_arguments)]
 fn render_commit_detail(app: &App, frame: &mut Frame) {
     let theme = &app.theme;
     let Overlay::CommitDetail {

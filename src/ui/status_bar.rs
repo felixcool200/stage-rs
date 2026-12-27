@@ -22,6 +22,12 @@ pub fn render_header(app: &App, frame: &mut Frame, area: Rect) {
         n => format!(" ●{n} to send "),
     };
 
+    let agent = if app.agent_waiting {
+        " agent waiting "
+    } else {
+        ""
+    };
+
     let (shown, shown_color, keys) = match &app.commit {
         Some(c) => (
             format!(" commit {} {:.60} ", c.hash, c.message),
@@ -51,6 +57,10 @@ pub fn render_header(app: &App, frame: &mut Frame, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(shown, Style::default().fg(app.theme.fg).bg(shown_color)),
+        Span::styled(
+            agent,
+            Style::default().fg(app.theme.black).bg(app.theme.yellow),
+        ),
         Span::styled(review, Style::default().fg(app.theme.yellow)),
         Span::styled(keys, Style::default().fg(app.theme.fg_dim)),
     ]);

@@ -5,12 +5,13 @@
 
 use crate::app::DiffState;
 use crate::git::{format_timestamp, DiffLine, DiffLineKind};
-use color_eyre::eyre::WrapErr;
+use color_eyre::eyre::{eyre, WrapErr};
 use color_eyre::Result;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 /// Longer selections are cut off in the prompt; the line range still says it all.
 const MAX_QUOTED_LINES: usize = 40;
@@ -116,6 +117,11 @@ pub fn count_label(n: usize) -> String {
 
 /// Turn review comments into a prompt for the agent that wrote the code.
 pub fn build_prompt(comments: &[Comment], worktree: &str, branch: &str) -> String {
+    if comments.is_empty() {
+        return format!(
+            "I reviewed the code in `{worktree}` (branch `{branch}`) and have no comments.\n"
+        );
+    }
     let mut out = format!(
         "I reviewed the code in `{worktree}` (branch `{branch}`). Address every comment below. \
          If a comment asks a question, answer it before you change anything. \
@@ -219,6 +225,17 @@ impl SavedPrompt {
     }
 }
 
+/// How often a waiting agent looks for its review, and shows that it is there.
+const WAIT_POLL: Duration = Duration::from_millis(500);
+/// An agent that was silent for this long has been stopped.
+const WAIT_LOST: Duration = Duration::from_secs(5);
+
+/// The path of a worktree as it is written in prompts and file names.
+pub fn worktree_name(worktree: &Path) -> String {
+    let name = worktree.to_string_lossy();
+    name.trim_end_matches('/').to_string()
+}
+
 impl Store {
     pub fn at(root: PathBuf) -> Self {
         Self { root }
@@ -246,9 +263,15 @@ impl Store {
     }
 
     fn pending_file(&self, worktree: &Path) -> PathBuf {
-        let name = worktree.to_string_lossy();
-        let name = name.trim_end_matches('/').replace('/', "%");
+        let name = worktree_name(worktree).replace('/', "%");
         self.root.join("pending").join(format!("{name}.json"))
+    }
+
+    /// Exists while an agent waits for a review of `worktree`. Sending the
+    /// review deletes it.
+    fn waiting_file(&self, worktree: &Path) -> PathBuf {
+        let name = worktree_name(worktree).replace('/', "%");
+        self.root.join("waiting").join(format!("{name}.pid"))
     }
 
     /// Comments on `worktree` that haven't been sent yet.
@@ -319,6 +342,56 @@ impl Store {
         }
         prompts.sort_by(|a, b| b.file.cmp(&a.file));
         Ok(prompts)
+    }
+
+    /// The prompt that was sent last from `worktree`.
+    pub fn last_prompt(&self, worktree: &Path) -> Result<Option<SavedPrompt>> {
+        let name = worktree_name(worktree);
+        let mut prompts = self.prompts()?.into_iter();
+        Ok(prompts.find(|p| p.get("worktree") == name))
+    }
+
+    /// Block until a review of `worktree` is sent. It is then the last prompt.
+    pub fn wait_for_review(&self, worktree: &Path) -> Result<()> {
+        self.start_waiting(worktree)?;
+        while self.keep_waiting(worktree)? {
+            std::thread::sleep(WAIT_POLL);
+        }
+        Ok(())
+    }
+
+    fn start_waiting(&self, worktree: &Path) -> Result<()> {
+        let pid = std::process::id().to_string();
+        write_file(&self.waiting_file(worktree), &pid)
+    }
+
+    /// Show that this process still waits. False once the review is sent.
+    fn keep_waiting(&self, worktree: &Path) -> Result<bool> {
+        let path = self.waiting_file(worktree);
+        // Never creates the file, which would undo a review sent just now
+        let touched = std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(SystemTime::now()))
+            .and_then(|()| std::fs::read_to_string(&path));
+        match touched {
+            Ok(pid) if pid == std::process::id().to_string() => Ok(true),
+            Ok(_) => Err(eyre!("another `stage-rs wait` took over in this worktree")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).wrap_err_with(|| format!("update {}", path.display())),
+        }
+    }
+
+    pub fn is_agent_waiting(&self, worktree: &Path) -> bool {
+        std::fs::metadata(self.waiting_file(worktree))
+            .and_then(|m| m.modified())
+            .is_ok_and(|seen| seen.elapsed().is_ok_and(|age| age < WAIT_LOST))
+    }
+
+    /// Let the waiting agent have the prompt that was saved last.
+    pub fn release_agent(&self, worktree: &Path) -> Result<()> {
+        let path = self.waiting_file(worktree);
+        std::fs::remove_file(&path).wrap_err_with(|| format!("delete {}", path.display()))
     }
 
     /// Record how a prompt turned out. Rereads the file first, to keep edits
@@ -419,6 +492,37 @@ mod tests {
 
         assert_eq!(store.pending(Path::new("/a/b")).unwrap(), comments);
         assert!(store.pending(Path::new("/a/c")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_waiting_for_a_review() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::at(dir.path().to_path_buf());
+        let worktree = Path::new("/a/b/");
+        assert!(!store.is_agent_waiting(worktree));
+
+        store.start_waiting(worktree).unwrap();
+        assert!(store.keep_waiting(worktree).unwrap());
+        assert!(store.is_agent_waiting(Path::new("/a/b")));
+        assert!(!store.is_agent_waiting(Path::new("/a/c")));
+
+        store.release_agent(worktree).unwrap();
+        assert!(!store.keep_waiting(worktree).unwrap(), "review sent");
+        assert!(!store.is_agent_waiting(worktree), "not created again");
+
+        // Killed while waiting: the file stays, but nobody touches it
+        store.start_waiting(worktree).unwrap();
+        let file = std::fs::File::options()
+            .write(true)
+            .open(store.waiting_file(worktree))
+            .unwrap();
+        file.set_modified(SystemTime::now() - WAIT_LOST).unwrap();
+        assert!(!store.is_agent_waiting(worktree));
+
+        // A newer `wait` replaces this one
+        write_file(&store.waiting_file(worktree), "other").unwrap();
+        let err = store.keep_waiting(worktree).unwrap_err().to_string();
+        assert!(err.contains("took over"), "{err}");
     }
 
     #[test]

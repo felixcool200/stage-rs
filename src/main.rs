@@ -11,7 +11,7 @@ mod theme;
 mod ui;
 
 use app::App;
-use color_eyre::Result;
+use color_eyre::{eyre::OptionExt, Result};
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{enable_raw_mode, EnterAlternateScreen};
@@ -31,12 +31,30 @@ fn main() -> Result<()> {
                 println!("stage-rs - read-only git viewer with side-by-side diffs");
                 println!();
                 println!("USAGE: stage-rs [PATH]");
+                println!("       stage-rs wait | last");
                 println!();
                 println!("ARGS:");
                 println!("  [PATH]  Path to git repository (default: current directory)");
                 println!();
+                println!("COMMANDS, for agents:");
+                println!("  wait  Wait until a review of this worktree is sent, and print it");
+                println!("  last  Print the last review of this worktree");
+                println!();
                 println!("OPTIONS:");
+                println!("  --skill     Print the agent skill file");
                 println!("  -h, --help  Show this help");
+                return Ok(());
+            }
+            "--skill" => {
+                print!("{}", include_str!("../SKILL.md"));
+                return Ok(());
+            }
+            // For a folder with one of these names, use ./wait or ./last
+            command @ ("wait" | "last") => {
+                if let Err(e) = print_review(command == "wait") {
+                    eprintln!("error: {e:#}");
+                    std::process::exit(1);
+                }
                 return Ok(());
             }
             other => {
@@ -74,6 +92,20 @@ fn main() -> Result<()> {
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     result
+}
+
+/// Give an agent the last review of the current worktree, or the next one.
+fn print_review(wait: bool) -> Result<()> {
+    let repo = git::GitRepo::open(".")?;
+    let store = review::Store::open_default();
+    if wait {
+        store.wait_for_review(repo.workdir())?;
+    }
+    let last = store
+        .last_prompt(repo.workdir())?
+        .ok_or_eyre("no review of this worktree has been sent")?;
+    print!("{}", last.prompt);
+    Ok(())
 }
 
 fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {

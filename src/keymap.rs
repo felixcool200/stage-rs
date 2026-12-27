@@ -350,7 +350,7 @@ static COMMENT_LIST: &[Binding] = &[
     },
     Binding {
         keys: &[KeyBind::plain(Char('p'))],
-        label: "copy prompt",
+        label: "send review",
         message: CopyReviewPrompt,
         show_in_hint: true,
     },

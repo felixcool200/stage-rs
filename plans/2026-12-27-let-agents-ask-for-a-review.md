@@ -1,6 +1,6 @@
 # Let Agents Ask for a Review
 
-> **Status:** IDEA. Nothing is built or tried yet.
+> **Status:** BUILT: `wait`, `last`, `--skill`, and the skill for herdr and tmux. Not built: `reply` (see Later) and rex.
 
 ## Why
 
@@ -48,7 +48,7 @@ Roughly what it should say:
 
 Most of it exists. Every sent prompt is already saved as a file, with its worktree at the top.
 
-- **`stage-rs wait`** looks for a new prompt file for its worktree. While it waits it leaves a small marker file, so that stage-rs can show `agent waiting`. The marker needs the process ID, so that one left behind by a killed agent is ignored.
+- **`stage-rs wait`** looks for a new prompt file for its worktree. While it waits it leaves a small marker file, so that stage-rs can show `agent waiting`. The waiting command keeps touching the marker, so that one left behind by a killed agent is ignored.
 - **`Space` `p`** saves the prompt as now. If an agent is waiting, that is all it has to do. Otherwise it copies as well.
 - **`main.rs`** has to tell commands from paths. Today the first argument is always a path.
 

@@ -17,7 +17,7 @@ cargo fmt                          # Format
 
 ## Product shape
 
-stage-rs is for reviewing code written by AI agents. The reviewer reads diffs, comments on lines, and copies the comments out as one prompt for the agent.
+stage-rs is for reviewing code written by AI agents. The reviewer reads diffs, comments on lines, and sends the comments to the agent as one prompt: to an agent that runs `stage-rs wait`, or else through the clipboard.
 
 It is a **read-only** viewer of the repository. An AI agent (or the user, in another terminal) stages, commits, stashes, rebases, and resolves conflicts; stage-rs shows the result. Do not add features that write to the repository, index, refs, or working tree. `o` opens `$EDITOR` to look up definitions; what the user does there is up to them, so stage-rs needs no language server of its own. Reviews are stored under `$XDG_DATA_HOME/stage-rs` (normally `~/.local/share/stage-rs`), never in the repository.
 
@@ -40,7 +40,7 @@ When an overlay is active, `event.rs` picks that overlay's `InputContext`; other
 
 - **`app.rs`** — Central state (`App` struct), `Message` enum, `Overlay` enum for modal popups, and `DiffState` for diff navigation. This is the largest file and the heart of the app.
 - **`git/`** — All git2 interactions behind a `GitRepo` wrapper, all read-only. `diff.rs` computes side-by-side diffs using the `similar` crate. `log.rs` has the commit log and blame. `DiffSource` says which change of a file is shown: working tree, staged, or a commit. `status.rs` builds the file list. `test_helpers.rs` (cfg(test) only) provides the `TestRepo` fixture used across the suite.
-- **`review.rs`** — `Comment` (line range, quoted code, text), `build_prompt`, and `Store`, which keeps unsent comments as JSON per worktree and sent prompts as Markdown files with metadata on top. `App::new` uses a dummy store in tests; set `app.store` to a temp dir when a test saves anything.
+- **`review.rs`** — `Comment` (line range, quoted code, text), `build_prompt`, and `Store`, which keeps unsent comments as JSON per worktree and sent prompts as Markdown files with metadata on top. A file in `waiting/` that `stage-rs wait` keeps touching shows that an agent waits; sending the review deletes it, and `wait` then prints the last prompt. `App::new` uses a dummy store in tests; set `app.store` to a temp dir when a test saves anything.
 - **`text_input.rs`** — Multi-line text editing for the comment box.
 - **`overlays/`** — Overlays that own their renderer, and their state where they have any: `comment_draft.rs`, `comment_list.rs`, `file_picker.rs`, `prompt_history.rs`. Other overlays still live inline in `app.rs` / `ui/popup.rs`.
 - **`keymap.rs`** — Table-driven key resolution with `InputContext` (FileList, DiffView, Select, plus one per overlay) determining which bindings are active. Hint lines in the UI are derived from the same tables.
@@ -55,6 +55,10 @@ Tests live in `#[cfg(test)] mod tests` blocks beside the code they exercise. Uni
 ### Following external changes
 
 The viewer only learns about changes by polling: auto-refresh runs every 2 sec, but pauses while an overlay, the which-key popup, or the comment box is open, and while lines are being selected. On refresh the selection follows the selected file by path (and status section when the file appears twice), so the view doesn't jump when the agent stages or commits something. A conflicted file is shown as a regular diff against HEAD, markers included. A failed refresh is shown in the status bar and never exits the app; if the viewed worktree was deleted, the view is emptied.
+
+### Agents
+
+`SKILL.md` is the skill that `stage-rs --skill` prints. It is compiled in, and is the only place that knows about herdr, tmux, and other multiplexers; keep that out of the code. Update it when the commands change.
 
 ### Clipboard
 

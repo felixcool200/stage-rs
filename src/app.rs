@@ -56,6 +56,8 @@ pub struct App {
     pub large_file_approved: Option<(String, DiffSource)>,
     /// Where review comments and sent prompts are kept (outside the repository)
     pub store: Store,
+    /// An agent runs `stage-rs wait` in this worktree
+    pub agent_waiting: bool,
     /// Review comments on this worktree that haven't been sent yet
     pub comments: Vec<Comment>,
     /// The comment being written (None = text box closed)
@@ -240,6 +242,7 @@ impl App {
             large_file_skipped: None,
             large_file_approved: None,
             store: Store::open_default(),
+            agent_waiting: false,
             comments: Vec::new(),
             draft: None,
             pending_editor: None,
@@ -279,7 +282,7 @@ impl App {
             .into_iter()
             .chain([
                 ('c', "review comments", OpenCommentList),
-                ('p', "copy review prompt", CopyReviewPrompt),
+                ('p', "send review", CopyReviewPrompt),
                 ('h', "prompt history", OpenPromptHistory),
                 ('f', "find file", OpenFilePicker),
                 ('l', "log", OpenGitLog),
@@ -382,6 +385,7 @@ impl App {
     /// The repository can change or vanish under the viewer at any time, so a
     /// failed refresh is shown in the status bar. Returning it would exit the app.
     fn handle_refresh(&mut self) -> Result<()> {
+        self.agent_waiting = self.store.is_agent_waiting(self.repo.workdir());
         if let Err(e) = self.refresh() {
             self.refresh_failed = true;
             if self.repo.workdir().exists() {
@@ -728,6 +732,7 @@ impl App {
     }
 
     fn load_comments(&mut self) {
+        self.agent_waiting = self.store.is_agent_waiting(self.repo.workdir());
         self.comments = match self.store.pending(self.repo.workdir()) {
             Ok(comments) => comments,
             Err(e) => {
@@ -819,28 +824,27 @@ impl App {
         }
     }
 
-    /// Put all comments on the clipboard as one prompt, and move them from the
-    /// unsent list to the history.
-    /// Without new comments, copy the last prompt again: something else may
-    /// have replaced it on the clipboard.
+    /// Send all comments as one prompt, and move them from the unsent list to
+    /// the history. It goes to the agent if one is waiting, even without
+    /// comments so that the agent can go on, and to the clipboard if not.
+    /// Then, without new comments, copy the last prompt again: something else
+    /// may have replaced it on the clipboard.
     fn handle_copy_review_prompt(&mut self) {
-        let worktree = self.repo.workdir().to_string_lossy().into_owned();
-        let worktree = worktree.trim_end_matches('/');
-        if self.comments.is_empty() {
-            self.status_message = Some(match self.store.prompts() {
-                Ok(prompts) => prompts
-                    .iter()
-                    .find(|p| p.get("worktree") == worktree)
-                    .map_or(NO_COMMENTS.into(), |last| self.copy_again(last)),
+        let worktree = review::worktree_name(self.repo.workdir());
+        // The last refresh may be a while ago
+        self.agent_waiting = self.store.is_agent_waiting(self.repo.workdir());
+        if self.comments.is_empty() && !self.agent_waiting {
+            self.status_message = Some(match self.store.last_prompt(self.repo.workdir()) {
+                Ok(last) => last.map_or(NO_COMMENTS.into(), |last| self.copy_again(&last)),
                 Err(e) => format!("Cannot load prompts: {e}"),
             });
             return;
         }
         let sent = self.comments.clone();
-        let prompt = review::build_prompt(&sent, worktree, &self.branch_name);
+        let prompt = review::build_prompt(&sent, &worktree, &self.branch_name);
         let head = self.repo.head_oid().map(|oid| oid.to_string());
         let meta = [
-            ("worktree", worktree),
+            ("worktree", worktree.as_str()),
             ("branch", self.branch_name.as_str()),
             ("head", head.as_deref().unwrap_or_default()),
             ("comments", &sent.len().to_string()),
@@ -855,13 +859,21 @@ impl App {
                 return;
             }
         };
-        let copied = (self.clipboard)(&prompt);
+        let count = review::count_label(sent.len());
+        let handed_over = if std::mem::take(&mut self.agent_waiting) {
+            self.store
+                .release_agent(self.repo.workdir())
+                .map(|()| match sent.len() {
+                    0 => "Told the agent you have no comments".to_string(),
+                    _ => format!("Sent {count} to the agent"),
+                })
+        } else {
+            (self.clipboard)(&prompt)
+                .map(|()| format!("Copied a prompt with {count} (Space p: copy again)"))
+        };
         self.overlay = Overlay::None;
-        self.status_message = Some(match copied {
-            Ok(()) => format!(
-                "Copied a prompt with {} (Space p: copy again)",
-                review::count_label(sent.len())
-            ),
+        self.status_message = Some(match handed_over {
+            Ok(message) => message,
             Err(e) => format!("{e}. The prompt is in {}", saved.file.display()),
         });
         if let Err(e) = self.change_comments(|comments| comments.retain(|c| !sent.contains(c))) {
@@ -1923,6 +1935,43 @@ mod tests {
         other.update(CopyReviewPrompt).unwrap();
         assert_eq!(COPIED.take(), "");
         assert_eq!(other.status_message.as_deref(), Some(NO_COMMENTS));
+    }
+
+    #[test]
+    fn test_waiting_agent_gets_the_review_instead_of_the_clipboard() {
+        let tr = TestRepo::with_initial_commit();
+        tr.write_file("a.txt", "a\n");
+        let data = tempfile::TempDir::new().unwrap();
+        let mut app = review_app(&tr.path_str(), &data);
+        let waiting = data.path().join("waiting");
+        let agent_waits = |app: &mut App| {
+            let name = review::worktree_name(&tr.workdir()).replace('/', "%");
+            std::fs::create_dir_all(&waiting).unwrap();
+            std::fs::write(waiting.join(format!("{name}.pid")), "1").unwrap();
+            app.update(Message::AutoRefresh).unwrap();
+            assert!(app.agent_waiting);
+        };
+        let last = |app: &App| app.store.last_prompt(&tr.workdir()).unwrap().unwrap();
+        use Message::*;
+
+        agent_waits(&mut app);
+        update_all(&mut app, &[SwitchPanel, StartSelect]);
+        write_comment(&mut app, "Why?");
+        app.update(CopyReviewPrompt).unwrap();
+        let message = app.status_message.as_deref();
+        assert_eq!(message, Some("Sent 1 comment to the agent"));
+        assert!(last(&app).prompt.contains("Why?"));
+        assert_eq!(COPIED.take(), "");
+        assert!(!app.agent_waiting && app.comments.is_empty());
+        assert_eq!(std::fs::read_dir(&waiting).unwrap().count(), 0);
+
+        // Nothing to say about the next round
+        agent_waits(&mut app);
+        app.update(CopyReviewPrompt).unwrap();
+        let message = app.status_message.as_deref();
+        assert_eq!(message, Some("Told the agent you have no comments"));
+        assert!(last(&app).prompt.contains("no comments"));
+        assert_eq!(COPIED.take(), "");
     }
 
     #[test]

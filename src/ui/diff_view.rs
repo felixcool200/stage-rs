@@ -1,5 +1,5 @@
 use crate::app::{App, ConflictState, DiffState, Panel};
-use crate::git::DiffLineKind;
+use crate::git::{DiffLine, DiffLineKind};
 use crate::keymap::{self, InputContext};
 use crate::syntax;
 use crate::theme::Theme;
@@ -37,26 +37,6 @@ pub fn render_left(app: &App, frame: &mut Frame, area: Rect) {
         None
     };
 
-    // Build a map from display line index to old-file line index for blame
-    let blame_map: Vec<Option<usize>> = if blame_data.is_some() {
-        let mut file_line = 0usize;
-        ds.left_lines
-            .iter()
-            .map(|dl| {
-                match dl.kind {
-                    DiffLineKind::Equal | DiffLineKind::Removed => {
-                        let idx = file_line;
-                        file_line += 1;
-                        Some(idx)
-                    }
-                    _ => None, // Spacer lines have no blame
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
     let lines: Vec<Line> = ds
         .left_lines
         .iter()
@@ -65,18 +45,14 @@ pub fn render_left(app: &App, frame: &mut Frame, area: Rect) {
         .take(visible_height)
         .map(|(i, dl)| {
             let highlight = get_line_highlight(ds, i, is_focused);
-            let line_num = format!("{:>4} ", i + 1);
+            let line_num = line_number(dl);
             let (num_style, text_style) = line_styles(&dl.kind, &highlight, theme);
 
             let mut spans = Vec::new();
 
             // Show blame annotation if enabled
             if let Some(blame) = blame_data {
-                let blame_line = blame_map
-                    .get(i)
-                    .copied()
-                    .flatten()
-                    .and_then(|fi| blame.get(fi));
+                let blame_line = dl.line_no.and_then(|n| blame.get(n - 1));
                 if let Some(bl) = blame_line {
                     let annotation = format!("{} {:>8} ", bl.hash, truncate_str(&bl.author, 8));
                     spans.push(Span::styled(annotation, Style::default().fg(theme.fg_dim)));
@@ -175,7 +151,7 @@ fn render_right_diff(app: &App, frame: &mut Frame, area: Rect) {
         .map(|(i, dl)| {
             let highlight = get_line_highlight(ds, i, is_focused);
 
-            let line_num = format!("{:>4} ", i + 1);
+            let line_num = line_number(dl);
             let (num_style, text_style) = line_styles(&dl.kind, &highlight, theme);
 
             let mut spans = vec![Span::styled(line_num, num_style)];
@@ -200,6 +176,14 @@ fn render_right_diff(app: &App, frame: &mut Frame, area: Rect) {
         bar_area,
         theme,
     );
+}
+
+/// The file's own line number, or blank padding for a spacer.
+fn line_number(dl: &DiffLine) -> String {
+    match dl.line_no {
+        Some(n) => format!("{n:>4} "),
+        None => " ".repeat(5),
+    }
 }
 
 #[derive(PartialEq, Eq)]

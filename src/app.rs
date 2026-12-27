@@ -960,7 +960,7 @@ impl App {
                         .filter(|l| {
                             l.kind == git::DiffLineKind::Added || l.kind == git::DiffLineKind::Equal
                         })
-                        .map(|l| l.content.clone())
+                        .map(|l| l.source().to_string())
                         .collect();
                     if !lines.is_empty() {
                         return Some(lines.join("\n"));
@@ -1555,6 +1555,15 @@ mod tests {
         assert!(app.blame_data.is_none());
         let msg = app.status_message.as_deref().unwrap();
         assert!(msg.starts_with("Blame failed"), "{msg}");
+    }
+
+    #[test]
+    fn test_yank_hunk_keeps_tabs() {
+        let tr = TestRepo::with_initial_commit();
+        tr.write_file("Makefile", "all:\n\tcargo build\n");
+        let mut app = App::new(&tr.path_str()).unwrap();
+        app.update(Message::SwitchPanel).unwrap();
+        assert_eq!(app.get_yank_text().unwrap(), "all:\n\tcargo build");
     }
 
     #[test]

@@ -8,6 +8,43 @@ pub struct DiffLine {
     pub content: String,
     pub kind: DiffLineKind,
     pub hunk_index: Option<usize>,
+    /// 1-based line number in this side's file (None for spacers and headers)
+    pub line_no: Option<usize>,
+    /// The original text, kept when `content` had its tabs expanded for display
+    raw: Option<String>,
+}
+
+impl DiffLine {
+    /// A line that isn't part of either file, such as a header or a spacer.
+    pub fn label(content: String, kind: DiffLineKind, hunk_index: Option<usize>) -> Self {
+        Self {
+            content,
+            kind,
+            hunk_index,
+            line_no: None,
+            raw: None,
+        }
+    }
+
+    fn numbered(
+        text: &str,
+        kind: DiffLineKind,
+        hunk_index: Option<usize>,
+        index: Option<usize>,
+    ) -> Self {
+        Self {
+            content: text.replace('\t', "    "),
+            kind,
+            hunk_index,
+            line_no: index.map(|i| i + 1),
+            raw: text.contains('\t').then(|| text.to_string()),
+        }
+    }
+
+    /// The text as it is in the file.
+    pub fn source(&self) -> &str {
+        self.raw.as_deref().unwrap_or(&self.content)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +124,7 @@ pub fn compute_diff(old: &str, new: &str) -> (Vec<DiffLine>, Vec<DiffLine>, Vec<
     let mut hunk_index: usize = 0;
 
     for change in diff.iter_all_changes() {
-        let text = change.value().trim_end_matches('\n').replace('\t', "    ");
+        let text = change.value().trim_end_matches('\n');
         let display_row = left_lines.len();
 
         match change.tag() {
@@ -100,48 +137,42 @@ pub fn compute_diff(old: &str, new: &str) -> (Vec<DiffLine>, Vec<DiffLine>, Vec<
                     hunk_index += 1;
                 }
 
-                left_lines.push(DiffLine {
-                    content: text.clone(),
-                    kind: DiffLineKind::Equal,
-                    hunk_index: None,
-                });
-                right_lines.push(DiffLine {
-                    content: text,
-                    kind: DiffLineKind::Equal,
-                    hunk_index: None,
-                });
+                let equal = DiffLineKind::Equal;
+                left_lines.push(DiffLine::numbered(
+                    text,
+                    equal.clone(),
+                    None,
+                    change.old_index(),
+                ));
+                right_lines.push(DiffLine::numbered(text, equal, None, change.new_index()));
             }
             ChangeTag::Delete => {
                 if current_hunk_start.is_none() {
                     current_hunk_start = Some(display_row);
                 }
 
-                left_lines.push(DiffLine {
-                    content: text,
-                    kind: DiffLineKind::Removed,
-                    hunk_index: Some(hunk_index),
-                });
-                right_lines.push(DiffLine {
-                    content: String::new(),
-                    kind: DiffLineKind::Spacer,
-                    hunk_index: Some(hunk_index),
-                });
+                let hunk = Some(hunk_index);
+                left_lines.push(DiffLine::numbered(
+                    text,
+                    DiffLineKind::Removed,
+                    hunk,
+                    change.old_index(),
+                ));
+                right_lines.push(DiffLine::label(String::new(), DiffLineKind::Spacer, hunk));
             }
             ChangeTag::Insert => {
                 if current_hunk_start.is_none() {
                     current_hunk_start = Some(display_row);
                 }
 
-                left_lines.push(DiffLine {
-                    content: String::new(),
-                    kind: DiffLineKind::Spacer,
-                    hunk_index: Some(hunk_index),
-                });
-                right_lines.push(DiffLine {
-                    content: text,
-                    kind: DiffLineKind::Added,
-                    hunk_index: Some(hunk_index),
-                });
+                let hunk = Some(hunk_index);
+                left_lines.push(DiffLine::label(String::new(), DiffLineKind::Spacer, hunk));
+                right_lines.push(DiffLine::numbered(
+                    text,
+                    DiffLineKind::Added,
+                    hunk,
+                    change.new_index(),
+                ));
             }
         }
     }
@@ -167,6 +198,21 @@ mod tests {
 
         let (_, _, hunks) = compute_diff(old, new);
         assert_eq!(hunks.len(), 2);
+    }
+
+    #[test]
+    fn test_compute_diff_numbers_file_lines_not_rows() {
+        let (left, right, _) = compute_diff("a\nold\nb\n", "a\nnew 1\nnew 2\nb\n");
+        let numbers = |lines: &[DiffLine]| lines.iter().map(|l| l.line_no).collect::<Vec<_>>();
+        assert_eq!(numbers(&left), [Some(1), Some(2), None, None, Some(3)]);
+        assert_eq!(numbers(&right), [Some(1), None, Some(2), Some(3), Some(4)]);
+    }
+
+    #[test]
+    fn test_compute_diff_expands_tabs_but_keeps_source() {
+        let (_, right, _) = compute_diff("", "\tindented\n");
+        assert_eq!(right[0].content, "    indented");
+        assert_eq!(right[0].source(), "\tindented");
     }
 
     #[test]

@@ -92,11 +92,7 @@ pub fn get_commit_diff_sides(repo: &Repository, hash: &str) -> Result<CommitDiff
         let ext = syntax::file_extension(&path).map(String::from);
 
         // File header line
-        let header = DiffLine {
-            content: format!("── {} ──", path),
-            kind: DiffLineKind::Equal,
-            hunk_index: None,
-        };
+        let header = DiffLine::label(format!("── {path} ──"), DiffLineKind::Equal, None);
         left_lines.push(header.clone());
         right_lines.push(header);
         file_extensions.push(None); // no highlighting for header
@@ -138,11 +134,7 @@ pub fn get_commit_diff_sides(repo: &Repository, hash: &str) -> Result<CommitDiff
 
         // Blank separator between files
         if di + 1 < num_deltas {
-            let sep = DiffLine {
-                content: String::new(),
-                kind: DiffLineKind::Equal,
-                hunk_index: None,
-            };
+            let sep = DiffLine::label(String::new(), DiffLineKind::Equal, None);
             left_lines.push(sep.clone());
             right_lines.push(sep);
             file_extensions.push(None);

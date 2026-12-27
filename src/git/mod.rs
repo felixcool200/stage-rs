@@ -40,6 +40,11 @@ impl GitRepo {
         head_name(&self.repo)
     }
 
+    /// The commit HEAD points at, or None before the first commit.
+    pub fn head_oid(&self) -> Option<git2::Oid> {
+        self.repo.head().ok()?.target()
+    }
+
     pub fn get_file_statuses(&self) -> Result<Vec<FileEntry>> {
         status::get_file_statuses(&self.repo)
     }

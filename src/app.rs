@@ -38,6 +38,8 @@ pub struct App {
     pub file_filter: Option<String>,
     /// Blame annotations for the current file (None = blame not loaded)
     pub blame_data: Option<Vec<BlameLine>>,
+    /// File and HEAD commit that `blame_data` was loaded for
+    pub blame_source: Option<(String, Option<git2::Oid>)>,
     pub show_blame: bool,
     /// Which-key popup entries (None = popup closed)
     pub which_key: Option<Vec<WhichKeyEntry>>,
@@ -192,6 +194,7 @@ impl App {
             overlay: Overlay::None,
             file_filter: None,
             blame_data: None,
+            blame_source: None,
             show_blame: false,
             which_key: None,
             conflict_state: None,
@@ -464,22 +467,35 @@ impl App {
         if self.show_blame {
             self.show_blame = false;
             self.blame_data = None;
+            self.blame_source = None;
             self.status_message = Some("Blame off".into());
         } else if let Some(ds) = &self.diff_state {
             let path = ds.file_path.clone();
-            match self.repo.get_blame(&path) {
-                Ok(data) => {
-                    self.blame_data = Some(data);
-                    self.show_blame = true;
-                    self.status_message = Some("Blame on".into());
-                }
-                Err(e) => {
-                    self.status_message = Some(format!("Blame failed: {e}"));
-                }
+            self.blame_source = None;
+            self.load_blame(&path);
+            if self.blame_data.is_some() {
+                self.show_blame = true;
+                self.status_message = Some("Blame on".into());
             }
         } else {
             self.status_message = Some("No file selected for blame".into());
         }
+    }
+
+    /// Load blame for `path`, unless it is loaded and HEAD hasn't moved since.
+    fn load_blame(&mut self, path: &str) {
+        let source = Some((path.to_string(), self.repo.head_oid()));
+        if self.blame_source == source {
+            return;
+        }
+        self.blame_source = source;
+        self.blame_data = match self.repo.get_blame(path) {
+            Ok(data) => Some(data),
+            Err(e) => {
+                self.status_message = Some(format!("Blame failed: {e}"));
+                None
+            }
+        };
     }
 
     fn handle_yank(&mut self) {
@@ -549,6 +565,7 @@ impl App {
                 self.diff_state = None;
                 self.conflict_state = None;
                 self.blame_data = None;
+                self.blame_source = None;
                 self.large_file_skipped = None;
                 self.file_filter = None;
                 self.selected_index = 0;
@@ -1034,14 +1051,8 @@ impl App {
         }
         self.conflict_state = None;
 
-        // Refresh blame data when file changes
-        let file_changed = self
-            .diff_state
-            .as_ref()
-            .map(|ds| ds.file_path != path)
-            .unwrap_or(true);
-        if file_changed && self.show_blame {
-            self.blame_data = self.repo.get_blame(&path).ok();
+        if self.show_blame {
+            self.load_blame(&path);
         }
 
         let staged = matches!(status, FileStatus::Staged(_));
@@ -1507,6 +1518,31 @@ mod tests {
         std::fs::remove_file(tr.workdir().join("big.txt")).unwrap();
         app.update(Message::AutoRefresh).unwrap();
         assert!(app.large_file_skipped.is_none(), "file deleted");
+    }
+
+    #[test]
+    fn test_blame_follows_commits_and_reports_errors() {
+        let tr = TestRepo::with_initial_commit();
+        tr.write_file("hello.txt", "hello\nedit\n");
+        tr.write_file("untracked.txt", "no history\n");
+        let mut app = App::new(&tr.path_str()).unwrap();
+        select_path(&mut app, "hello.txt");
+        app.update(Message::ToggleBlame).unwrap();
+        assert_eq!(app.blame_data.as_ref().unwrap().len(), 1);
+
+        tr.add_and_commit("hello.txt", "hello\nedit\n", "agent commit");
+        tr.write_file("hello.txt", "hello\nedit\nmore\n");
+        app.update(Message::AutoRefresh).unwrap();
+
+        let head = tr.repo.head().unwrap().target().unwrap().to_string();
+        let blame = app.blame_data.as_ref().unwrap();
+        assert_eq!(blame.len(), 2);
+        assert!(head.starts_with(&blame[1].hash));
+
+        select_path(&mut app, "untracked.txt");
+        assert!(app.blame_data.is_none());
+        let msg = app.status_message.as_deref().unwrap();
+        assert!(msg.starts_with("Blame failed"), "{msg}");
     }
 
     // ── Conflict view ──

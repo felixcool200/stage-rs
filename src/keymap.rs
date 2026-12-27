@@ -264,6 +264,12 @@ static SELECT: &[Binding] = &[
         show_in_hint: true,
     },
     Binding {
+        keys: &[KeyBind::plain(Char('d'))],
+        label: "definition",
+        message: GoToDefinition,
+        show_in_hint: true,
+    },
+    Binding {
         keys: &[KeyBind::plain(Up)],
         label: "move",
         message: SelectUp,
@@ -313,6 +319,12 @@ static SELECT: &[Binding] = &[
         keys: &[KeyBind::plain(KeyCode::PageDown)],
         label: "page",
         message: Message::PageDown,
+        show_in_hint: false,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Char(' '))],
+        label: "commands",
+        message: OpenWhichKey,
         show_in_hint: false,
     },
 ];

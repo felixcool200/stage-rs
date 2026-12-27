@@ -26,7 +26,7 @@ pub fn render(comments: &[Comment], selected: usize, theme: &Theme, frame: &mut 
         .map(|c| {
             ListItem::new(Line::from(vec![
                 Span::styled(
-                    format!(" {}  ", c.location()),
+                    format!(" {}  ", c.short_location()),
                     Style::default().fg(theme.cyan),
                 ),
                 Span::styled(

@@ -86,27 +86,49 @@ impl Comment {
     /// Removed lines count too, so there can be more lines than the numbers span.
     pub fn label(&self) -> String {
         match self.excerpt.len() {
-            1 => format!("{} (1 line)", self.location()),
-            n => format!("{} ({n} lines)", self.location()),
+            1 => format!("{} (1 line)", self.short_location()),
+            n => format!("{} ({n} lines)", self.short_location()),
         }
     }
 
+    /// The location for the screen, where a long path would hide what follows.
+    pub fn short_location(&self) -> String {
+        self.location_in(&short_path(&self.path))
+    }
+
     pub fn location(&self) -> String {
+        self.location_in(&self.path)
+    }
+
+    fn location_in(&self, path: &str) -> String {
         let lines = if self.start == self.end {
             self.start.to_string()
         } else {
             format!("{}-{}", self.start, self.end)
         };
         let location = if self.removed {
-            format!("{} (removed, old line {lines})", self.path)
+            format!("{path} (removed, old line {lines})")
         } else {
-            format!("{}:{lines}", self.path)
+            format!("{path}:{lines}")
         };
         match &self.commit {
             Some(commit) => format!("{location} in commit {commit:.10}"),
             None => location,
         }
     }
+}
+
+/// Only the last folders of a long path, such as "…/core/src/option.rs".
+pub fn short_path(path: &str) -> String {
+    const MAX: usize = 40;
+    if path.chars().count() <= MAX {
+        return path.to_string();
+    }
+    let mut ends = path.match_indices('/').map(|(i, _)| &path[i..]);
+    let fits = ends.clone().find(|end| end.chars().count() < MAX);
+    // A file name that is too long by itself is still shown whole
+    fits.or(ends.next_back())
+        .map_or(path.to_string(), |end| format!("…{end}"))
 }
 
 pub fn count_label(n: usize) -> String {
@@ -447,6 +469,24 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("## 2. src/a.rs (removed, old line 9)\n"));
+    }
+
+    #[test]
+    fn test_long_paths_are_short_on_screen_but_not_in_the_prompt() {
+        let library = "/home/me/.rustup/toolchains/stable/lib/library/core/src/option.rs";
+        assert_eq!(short_path("src/a.rs"), "src/a.rs");
+        assert_eq!(
+            short_path(library),
+            "…/stable/lib/library/core/src/option.rs"
+        );
+        let name = "x".repeat(50);
+        assert_eq!(short_path(&name), name);
+        assert_eq!(short_path(&format!("a/{name}")), format!("…/{name}"));
+
+        let mut c = comment(&["+x"], "Why?");
+        c.path = library.into();
+        assert!(c.label().starts_with("…/stable"));
+        assert!(build_prompt(&[c], "/w", "b").contains(library));
     }
 
     #[test]

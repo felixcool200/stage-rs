@@ -1,5 +1,7 @@
 use crate::app::{App, DiffState, Panel};
 use crate::git::{DiffLine, DiffLineKind, DiffSource};
+use crate::lsp;
+use crate::review;
 use crate::syntax;
 use crate::theme::Theme;
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
@@ -118,7 +120,10 @@ pub fn render_right(app: &App, frame: &mut Frame, area: Rect) {
             } else {
                 format!(" [hunk {}/{}]", ds.current_hunk + 1, ds.hunks.len())
             };
-            format!(" {side}{}{staged}{mode_info} ", ds.file_path)
+            format!(
+                " {side}{}{staged}{mode_info} ",
+                review::short_path(&ds.file_path)
+            )
         }
         None => " After ".into(),
     };
@@ -186,6 +191,7 @@ pub fn render_right(app: &App, frame: &mut Frame, area: Rect) {
     let paragraph = Paragraph::new(lines).block(block);
     frame.render_widget(paragraph, main_area);
     highlight_selection(ds, theme, frame, main_area);
+    label_names(app, ds, frame, main_area);
 
     super::overview_bar::render(
         frame,
@@ -195,6 +201,34 @@ pub fn render_right(app: &App, frame: &mut Frame, area: Rect) {
         bar_area,
         theme,
     );
+}
+
+/// Put a letter on each name of the selected line, to choose one with.
+fn label_names(app: &App, ds: &DiffState, frame: &mut Frame, panel: Rect) {
+    let (Some(names), Some(selection)) = (&app.names, &ds.selection) else {
+        return;
+    };
+    let row = selection.cursor;
+    let line = &ds.right_lines[row];
+    let inner = panel.inner(Margin::new(1, 1));
+    let text_start = Span::raw(line_number(app, ds, row, line)).width();
+    let style = Style::default()
+        .fg(app.theme.black)
+        .bg(app.theme.yellow)
+        .add_modifier(Modifier::BOLD);
+    for (name, label) in names.iter().zip(lsp::LABELS.chars()) {
+        let before = line.source()[..name.start].replace('\t', "    ");
+        if before.chars().count() < ds.h_scroll {
+            continue;
+        }
+        let x = text_start + Span::raw(skip_chars(&before, ds.h_scroll)).width();
+        let y = row.saturating_sub(ds.scroll);
+        if x < inner.width as usize && y < inner.height as usize {
+            frame.buffer_mut()[(inner.x + x as u16, inner.y + y as u16)]
+                .set_char(label)
+                .set_style(style);
+        }
+    }
 }
 
 /// The file's own line number, blank for a spacer, and a dot if there is a

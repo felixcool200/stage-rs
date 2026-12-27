@@ -118,6 +118,11 @@ pub fn get_diff_content(
                 String::new()
             };
 
+            // A file outside the repository, such as a library's, has no changes
+            if Path::new(path).is_absolute() {
+                return Ok((workdir_content.clone(), workdir_content));
+            }
+
             let index_content = get_index_content(repo, path)
                 .or_else(|_| get_head_content(repo, path))
                 .unwrap_or_default();

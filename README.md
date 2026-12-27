@@ -14,7 +14,7 @@ stage-rs is made for watching an AI agent work: the agent stages, commits, and r
 - **Side-by-side diff view** with syntax highlighting, for staged, unstaged, and untracked files
 - **Auto-refresh** every 2 seconds — the selection follows the file you're looking at as it moves between sections
 - **Review commits** — open one from the git log to read and comment on it like any other change
-- **Go to definition** — open `$EDITOR` at the line you are on, look things up there, and quit to come back to the review
+- **Go to definition** (`d`) in Rust, Python, and C/C++, also into libraries. Comment on what you find there, and go back with `Space` `o`
 - **Git blame** annotations inline with diffs
 - **Find any file** with `/`, changed or not, with the same fuzzy search as Helix
 - **Context-sensitive commands** via Space (which-key style popup)
@@ -59,7 +59,19 @@ With several agents in separate worktrees, open one stage-rs in each. Comments a
 | `Space` `p` | Send the review to the waiting agent, or copy it if none is waiting, and move its comments to the history. Without new comments, it tells the agent so, or copies the last prompt again |
 | `Space` `h` | Prompt history: copy again (`y`), mark as worked (`+`) or not (`-`) |
 
-To see what a function does, press `o` on its line. That opens `$EDITOR` there; in Helix, put the cursor on the name (`/name`, `Enter`), then `gd` goes to the definition and `Ctrl-o` back. When you quit the editor, the review is as you left it.
+### Looking things up
+
+| Key | Action |
+|-----|--------|
+| `d` | While selecting: go to the definition of a name on the line. With several names, each gets a letter to press |
+| `Space` `o` | Back to where you pressed `d`, one step at a time |
+| `o` | Open `$EDITOR` at the line. When you quit it, the review is as you left it |
+
+You arrive with the definition selected, so `Enter` comments on it and `d` goes on from there.
+
+This uses the language's own server, which has to be installed: `rust-analyzer`, `pyright-langserver`, or `clangd`. It starts the first time you press `d`, and that time it has to read the project first, which can take a while in a large one. It then runs until you quit stage-rs. Language servers can write their own files in the project, such as `target/` or `.clangd/`, as they do with an editor.
+
+Only code as it is now can be looked up: not removed lines, and not lines of an old commit that have changed since.
 
 Auto-refresh pauses while you select and write, so the code doesn't move under you.
 

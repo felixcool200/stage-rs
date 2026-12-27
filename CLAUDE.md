@@ -19,7 +19,7 @@ cargo fmt                          # Format
 
 stage-rs is for reviewing code written by AI agents. The reviewer reads diffs, comments on lines, and sends the comments to the agent as one prompt: to an agent that runs `stage-rs wait`, or else through the clipboard.
 
-It is a **read-only** viewer of the repository. An AI agent (or the user, in another terminal) stages, commits, stashes, rebases, and resolves conflicts; stage-rs shows the result. Do not add features that write to the repository, index, refs, or working tree. `o` opens `$EDITOR` to look up definitions; what the user does there is up to them, so stage-rs needs no language server of its own. Reviews are stored under `$XDG_DATA_HOME/stage-rs` (normally `~/.local/share/stage-rs`), never in the repository.
+It is a **read-only** viewer of the repository. An AI agent (or the user, in another terminal) stages, commits, stashes, rebases, and resolves conflicts; stage-rs shows the result. Do not add features that write to the repository, index, refs, or working tree. `d` goes to a definition, so that the reviewer can look things up and comment there without leaving. That is all stage-rs uses language servers for: no diagnostics, completion, or edits. `o` opens `$EDITOR`; what the user does there is up to them. Reviews are stored under `$XDG_DATA_HOME/stage-rs` (normally `~/.local/share/stage-rs`), never in the repository.
 
 ## Architecture
 
@@ -32,7 +32,7 @@ It is a **read-only** viewer of the repository. An AI agent (or the user, in ano
 The main loop in `main.rs` drives this cycle and has these input paths:
 - Normal mode: keymap resolution via `event.rs`
 - Which-key popup: single-key command selection
-- Comment box and file picker (`App::is_typing`): raw terminal events go through `App::handle_text_event`
+- Comment box, file picker, and the letters on names (`App::is_typing`): raw terminal events go through `App::handle_text_event`
 
 When an overlay is active, `event.rs` picks that overlay's `InputContext`; otherwise `App::panel_context` does. Keys still resolve through the `keymap.rs` tables. Which-key, comment, and file picker input skip the keymap entirely.
 
@@ -41,6 +41,7 @@ When an overlay is active, `event.rs` picks that overlay's `InputContext`; other
 - **`app.rs`** — Central state (`App` struct), `Message` enum, `Overlay` enum for modal popups, and `DiffState` for diff navigation. This is the largest file and the heart of the app.
 - **`git/`** — All git2 interactions behind a `GitRepo` wrapper, all read-only. `diff.rs` computes side-by-side diffs using the `similar` crate. `log.rs` has the commit log and blame. `DiffSource` says which change of a file is shown: working tree, staged, or a commit. `status.rs` builds the file list. `test_helpers.rs` (cfg(test) only) provides the `TestRepo` fixture used across the suite.
 - **`review.rs`** — `Comment` (line range, quoted code, text), `build_prompt`, and `Store`, which keeps unsent comments as JSON per worktree and sent prompts as Markdown files with metadata on top. A file in `waiting/` that `stage-rs wait` keeps touching shows that an agent waits; sending the review deletes it, and `wait` then prints the last prompt. `App::new` uses a dummy store in tests; set `app.store` to a temp dir when a test saves anything.
+- **`lsp.rs`** — Go to definition. One thread per language server, started by the first question to it, so a slow server never blocks the screen; the main loop collects the answer with `App::check_definition`. `SERVERS` lists the languages. The servers can write their own files in the repository (`target/`, `.clangd/`, `.cache/`); stage-rs itself still writes nothing.
 - **`text_input.rs`** — Multi-line text editing for the comment box.
 - **`overlays/`** — Overlays that own their renderer, and their state where they have any: `comment_draft.rs`, `comment_list.rs`, `file_picker.rs`, `prompt_history.rs`. Other overlays still live inline in `app.rs` / `ui/popup.rs`.
 - **`keymap.rs`** — Table-driven key resolution with `InputContext` (FileList, DiffView, Select, plus one per overlay) determining which bindings are active. Hint lines in the UI are derived from the same tables.
@@ -50,7 +51,7 @@ When an overlay is active, `event.rs` picks that overlay's `InputContext`; other
 
 ### Testing
 
-Tests live in `#[cfg(test)] mod tests` blocks beside the code they exercise. Unit tests on pure functions live in `git/diff.rs`, `keymap.rs`, `review.rs`, `text_input.rs`, `syntax.rs`, and `overlays/`. Integration tests in `git/status.rs`, `git/log.rs`, and `app.rs` drive a real `git2::Repository` via `git/test_helpers.rs::TestRepo` — a `tempfile::TempDir` + `Repository::init` with user config preset. Use `TestRepo::with_initial_commit()` when a test needs an existing HEAD; use `TestRepo::new()` for a repo with no commits yet. Because the app never writes, tests set up repository state themselves: `TestRepo::add_worktree()` creates linked worktrees. The TUI rendering layer (`ui/`) has a few tests in `ui.rs`, which draw to a `TestBackend`.
+Tests live in `#[cfg(test)] mod tests` blocks beside the code they exercise. Unit tests on pure functions live in `git/diff.rs`, `keymap.rs`, `lsp.rs` (against a fake server), `review.rs`, `text_input.rs`, `syntax.rs`, and `overlays/`. Integration tests in `git/status.rs`, `git/log.rs`, and `app.rs` drive a real `git2::Repository` via `git/test_helpers.rs::TestRepo` — a `tempfile::TempDir` + `Repository::init` with user config preset. Use `TestRepo::with_initial_commit()` when a test needs an existing HEAD; use `TestRepo::new()` for a repo with no commits yet. Because the app never writes, tests set up repository state themselves: `TestRepo::add_worktree()` creates linked worktrees. The TUI rendering layer (`ui/`) has a few tests in `ui.rs`, which draw to a `TestBackend`.
 
 ### Following external changes
 
@@ -70,7 +71,7 @@ Prompts are copied by piping them to system clipboard tools (`wl-copy`, `xclip`,
 - **git2 0.19** — libgit2 bindings (all git operations).
 - **similar 2** — Text diffing engine (with `text` feature)
 - **color-eyre 0.6** — Error handling
-- **serde 1** + **serde_json 1** — Storage of unsent review comments
+- **serde 1** + **serde_json 1** — Storage of unsent review comments, and messages to language servers
 - **syntect 5** — Syntax highlighting (default syntaxes/themes, regex-onig backend). Slow, so `syntax.rs` caches the colours of each line; every key press redraws the screen.
 - **nucleo-matcher 0.3** — Fuzzy matching in the file picker, the same as in Helix
 - `instability` pinned to 0.3.7 in Cargo.lock for rustc 1.87 compatibility
@@ -81,4 +82,5 @@ Prompts are copied by piping them to system clipboard tools (`wl-copy`, `xclip`,
 - `DiffLine.content` has tabs expanded for display. Use `source()` for text that leaves the app, and `line_no` for file line numbers; display rows are not file lines.
 - `App.pending_editor` is set by `Message::OpenEditor`; the main loop then hands the terminal to `$EDITOR` and takes it back when it exits.
 - `App.commit` is the commit being reviewed. Its files then fill `file_entries`, so the file list, diff, and comments work the same as for uncommitted changes. `Comment.commit` ties a comment to it.
-- `App.opened_file` is a file from the file picker without changes. While it is set, it is shown instead of the selected entry; moving in the file list clears it.
+- `App.trail` holds the lines where definitions were looked up, for `Space` `o`. A definition in a library is shown by its absolute path, and can be commented on like any other file.
+- `App.opened_file` is a file without changes, from the file picker or a definition. While it is set, it is shown instead of the selected entry; moving in the file list clears it.

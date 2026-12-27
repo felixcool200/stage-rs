@@ -1011,7 +1011,9 @@ impl App {
             0
         } else {
             let full_path = self.repo.workdir().join(path);
-            std::fs::metadata(&full_path).map(|m| m.len()).unwrap_or(0)
+            std::fs::symlink_metadata(&full_path)
+                .map(|m| m.len())
+                .unwrap_or(0)
         }
     }
 

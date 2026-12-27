@@ -36,7 +36,12 @@ pub fn get_diff_content(repo: &Repository, path: &str, staged: bool) -> Result<(
         let workdir = repo.workdir().ok_or_else(|| eyre!("bare repo"))?;
         let full_path = workdir.join(path);
 
-        let workdir_content = if full_path.exists() {
+        let workdir_content = if full_path.is_symlink() {
+            // Git stores a symlink as its target path
+            std::fs::read_link(&full_path)?
+                .to_string_lossy()
+                .into_owned()
+        } else if full_path.exists() {
             std::fs::read_to_string(&full_path)?
         } else {
             String::new()

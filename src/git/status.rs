@@ -91,7 +91,7 @@ pub fn get_file_statuses(repo: &Repository) -> Result<Vec<FileEntry>> {
                 insertions: 0,
                 deletions: 0,
             });
-        } else if s.contains(Status::INDEX_MODIFIED) {
+        } else if s.intersects(Status::INDEX_MODIFIED | Status::INDEX_TYPECHANGE) {
             entries.push(FileEntry {
                 path: path.clone(),
                 status: FileStatus::Staged(ChangeKind::Modified),
@@ -115,7 +115,7 @@ pub fn get_file_statuses(repo: &Repository) -> Result<Vec<FileEntry>> {
         }
 
         // Unstaged changes (workdir vs index)
-        if s.contains(Status::WT_MODIFIED) {
+        if s.intersects(Status::WT_MODIFIED | Status::WT_TYPECHANGE) {
             entries.push(FileEntry {
                 path: path.clone(),
                 status: FileStatus::Unstaged(ChangeKind::Modified),
@@ -376,5 +376,32 @@ mod tests {
         let entry = entries.iter().find(|e| e.path == "hello.txt").unwrap();
         assert_eq!(entry.insertions, 1);
         assert_eq!(entry.deletions, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_statuses_file_replaced_by_symlink() {
+        let tr = TestRepo::with_initial_commit();
+        let path = tr.workdir().join("hello.txt");
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("missing-target", &path).unwrap();
+
+        let entries = get_file_statuses(&tr.repo).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "hello.txt");
+        assert_eq!(
+            entries[0].status,
+            FileStatus::Unstaged(ChangeKind::Modified)
+        );
+        // Like git, show the link itself rather than what it points to
+        let (old, new) = crate::git::diff::get_diff_content(&tr.repo, "hello.txt", false).unwrap();
+        assert_eq!((old.as_str(), new.as_str()), ("hello\n", "missing-target"));
+
+        let mut index = tr.repo.index().unwrap();
+        index.add_path(std::path::Path::new("hello.txt")).unwrap();
+        index.write().unwrap();
+        let entries = get_file_statuses(&tr.repo).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].status, FileStatus::Staged(ChangeKind::Modified));
     }
 }

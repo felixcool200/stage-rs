@@ -24,7 +24,7 @@ stage-rs is a **read-only** viewer. An AI agent (or the user, in another termina
 **TEA (The Elm Architecture) pattern** — the entire app follows a unidirectional data flow:
 
 1. **Event** → `event.rs` polls crossterm key events, resolves them via `keymap.rs` into a `Message`
-2. **Update** → `app.rs` `App::update(Message)` handles all state transitions in a single match
+2. **Update** → `app.rs` `App::update(Message)` handles all state transitions in a single match (exception: `poll_with_filter` and `poll_which_key` in `main.rs` mutate filter, selection, and popup state directly)
 3. **View** → `ui/` modules render the current `App` state as ratatui widgets (pure functions, no mutation)
 
 The main loop in `main.rs` drives this cycle and has three input paths:
@@ -32,7 +32,7 @@ The main loop in `main.rs` drives this cycle and has three input paths:
 - Filter mode: character input for file search
 - Which-key popup: single-key command selection
 
-When a modal overlay is active, key routing bypasses the normal keymap and goes through the overlay's `InputContext` in `event.rs`.
+When an overlay is active, `event.rs` picks that overlay's `InputContext`; keys still resolve through the `keymap.rs` tables. Filter and which-key input skip the keymap entirely.
 
 ### Key modules
 
@@ -46,11 +46,11 @@ When a modal overlay is active, key routing bypasses the normal keymap and goes 
 
 ### Testing
 
-Tests live in `#[cfg(test)] mod tests` blocks beside the code they exercise. Unit tests on pure functions live in `git/diff.rs`, `keymap.rs`, `conflict.rs`, and `syntax.rs`. Integration tests in `git/status.rs`, `git/log.rs`, `git/refs.rs`, `git/worktree.rs`, `overlays/`, and `app.rs` drive a real `git2::Repository` via `git/test_helpers.rs::TestRepo` — a `tempfile::TempDir` + `Repository::init` with user config preset. Use `TestRepo::with_initial_commit()` when a test needs an existing HEAD; use `TestRepo::new()` for tests that exercise the initial-commit path. Because the app never writes, tests set up repository state themselves: `TestRepo::stash()` creates stashes and `TestRepo::add_worktree()` creates linked worktrees. The TUI rendering layer (`ui/`) has no tests.
+Tests live in `#[cfg(test)] mod tests` blocks beside the code they exercise. Unit tests on pure functions live in `git/diff.rs`, `keymap.rs`, `conflict.rs`, and `syntax.rs`. Integration tests in `git/status.rs`, `git/log.rs`, `git/refs.rs`, `git/worktree.rs`, `overlays/`, and `app.rs` drive a real `git2::Repository` via `git/test_helpers.rs::TestRepo` — a `tempfile::TempDir` + `Repository::init` with user config preset. Use `TestRepo::with_initial_commit()` when a test needs an existing HEAD; use `TestRepo::new()` for a repo with no commits yet. Because the app never writes, tests set up repository state themselves: `TestRepo::stash()` creates stashes and `TestRepo::add_worktree()` creates linked worktrees. The TUI rendering layer (`ui/`) has no tests.
 
 ### Following external changes
 
-The viewer only learns about changes by polling: auto-refresh runs every 2 sec while no overlay is open. On refresh the selection follows the selected file by path (and status section when the file appears twice), so the view doesn't jump when the agent stages or commits something. Conflict files open in the conflict view while they still contain markers and fall back to a regular diff once the markers are gone.
+The viewer only learns about changes by polling: auto-refresh runs every 2 sec, but pauses while an overlay, the `/` filter, or the which-key popup is open. On refresh the selection follows the selected file by path (and status section when the file appears twice), so the view doesn't jump when the agent stages or commits something. Conflict files open in the conflict view while they still contain markers and fall back to a regular diff once the markers are gone.
 
 ### Clipboard
 
@@ -68,6 +68,5 @@ Yank operations pipe text to system clipboard tools (`wl-copy`, `xclip`, or `xse
 ## Special patterns to know
 
 - `main.rs` has `poll_*` functions for the filter and which-key input modes. The main loop dispatches to the right one based on current app state.
-- Auto-refresh (2 sec timer) is disabled while any overlay is open.
 - `Overlay` variants: GitLog, StashList, WorktreeList, BranchList, CommitDetail. Each has an `InputContext` in `keymap.rs` and a renderer in `ui/popup.rs` or `overlays/`.
 - Switching worktree replaces `App.repo` with a `GitRepo` opened at the new path and resets view state.

@@ -6,17 +6,10 @@ paths:
 
 # Testing
 
-When writing or modifying tests, load the `ce:writing-tests` skill.
-When a test passes alone but fails in a suite or behaves non-deterministically, load `ce:fixing-flaky-tests`.
-
-## Project specifics
-
-- All unit tests currently live alongside the code they exercise. The `git/diff.rs` module hosts the diff computation tests — keep new diff/hunk tests there.
-- The app never writes to the repo, so tests create the state they need through `TestRepo` (`add_and_commit`, `stash`, `add_worktree`) or git2 directly, then assert on what the viewer shows.
-- `tests/create_test_repo.sh` is a fixture script that builds a throwaway git repo for manual TUI verification. It is not a `cargo test` target.
-- `cargo test test_compute_diff` runs tests by name pattern; use this when iterating on a single behavior.
-
-| Symptom | Likely cause |
-|---|---|
-| Test passes alone, fails in suite | Shared on-disk state (libgit2 opens real repos) |
-| Random timing failures | Crossterm/ratatui buffer interactions |
+- Assert on observable behavior using real repositories, not mocks.
+- Use `TestRepo` (`git/test_helpers.rs`) for anything touching a repo; each instance has its own temp dir. Create state with `write_file`, `add_and_commit`, `stash`, `add_worktree`, or git2 directly, then assert on what the viewer shows.
+- Stash untracked files in tests: libgit2 can record an empty stash when a tracked file is written and stashed within the same mtime second.
+- Test diff logic through `compute_diff` in `git/diff.rs`, not `App::update`, and keep new diff/hunk tests there.
+- Prefer one table-driven test over copy-pasted `#[test]` functions.
+- When a test is flaky, find the cause; do not add sleeps or retries.
+- `tests/create_test_repo.sh [dir]` builds a throwaway repo for manual TUI checks. It is not a `cargo test` target.

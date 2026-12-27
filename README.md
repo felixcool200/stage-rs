@@ -22,7 +22,7 @@ stage-rs is made for watching an AI agent work: the agent stages, commits, and r
 ## Install
 
 ```
-cargo install --path .
+cargo install --locked --path .
 ```
 
 ## Usage
@@ -42,7 +42,7 @@ stage-rs /path/to/repo
 | `←` | Diff → file list |
 | `Space` | Open commands menu |
 | `/` | Filter file list |
-| `q` | Quit (or close an overlay) |
+| `q` | Quit (or close an overlay / leave the conflict view) |
 | `Ctrl+C` | Quit |
 
 ### Commands (Space on the Repository row)

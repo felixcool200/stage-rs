@@ -15,7 +15,6 @@ pub enum InputContext {
     Select,
     // Overlay contexts
     GitLog,
-    StashList,
     WorktreeList,
     BranchList,
     CommitDetail,
@@ -254,27 +253,6 @@ static GIT_LOG: &[Binding] = &[
         label: "view",
         message: ViewCommitDetail,
         show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Esc), KeyBind::plain(Char('q'))],
-        label: "close",
-        message: CloseOverlay,
-        show_in_hint: true,
-    },
-];
-
-static STASH_LIST: &[Binding] = &[
-    Binding {
-        keys: &[KeyBind::plain(Down)],
-        label: "navigate",
-        message: MoveDown,
-        show_in_hint: false,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Up)],
-        label: "navigate",
-        message: MoveUp,
-        show_in_hint: false,
     },
     Binding {
         keys: &[KeyBind::plain(Esc), KeyBind::plain(Char('q'))],
@@ -523,7 +501,6 @@ fn bindings_for(ctx: InputContext) -> &'static [Binding] {
         InputContext::FileList => FILE_LIST,
         InputContext::DiffView => DIFF_VIEW,
         InputContext::GitLog => GIT_LOG,
-        InputContext::StashList => STASH_LIST,
         InputContext::WorktreeList => WORKTREE_LIST,
         InputContext::BranchList => BRANCH_LIST,
         InputContext::CommitDetail => COMMIT_DETAIL,
@@ -608,7 +585,6 @@ mod tests {
         InputContext::FileList,
         InputContext::DiffView,
         InputContext::GitLog,
-        InputContext::StashList,
         InputContext::WorktreeList,
         InputContext::BranchList,
         InputContext::CommitDetail,
@@ -673,9 +649,6 @@ mod tests {
             (InputContext::DiffView, 's'),
             (InputContext::DiffView, 'i'),
             (InputContext::GitLog, 'r'),
-            (InputContext::StashList, 'p'),
-            (InputContext::StashList, 'a'),
-            (InputContext::StashList, 'd'),
             (InputContext::BranchList, 'n'),
         ];
         for (ctx, c) in cases {
@@ -684,7 +657,6 @@ mod tests {
                 "'{c}' should be unbound in {ctx:?}"
             );
         }
-        assert!(resolve(InputContext::StashList, key(KeyCode::Enter)).is_none());
         assert!(resolve(InputContext::BranchList, key(KeyCode::Enter)).is_none());
     }
 
@@ -798,7 +770,6 @@ mod tests {
     fn test_browsers_close_on_esc_and_q() {
         for ctx in [
             InputContext::GitLog,
-            InputContext::StashList,
             InputContext::WorktreeList,
             InputContext::BranchList,
             InputContext::CommitDetail,

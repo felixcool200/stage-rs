@@ -13,7 +13,7 @@ use std::path::Path;
 pub use diff::{compute_diff, DiffLine, DiffLineKind, Hunk};
 pub(crate) use log::format_timestamp;
 pub use log::{BlameLine, CommitDiffResult, LogEntry};
-pub use refs::{BranchEntry, StashEntry};
+pub use refs::BranchEntry;
 pub use status::{ChangeKind, FileEntry, FileStatus};
 pub use worktree::WorktreeEntry;
 
@@ -80,10 +80,6 @@ impl GitRepo {
         self.repo
             .workdir()
             .expect("bare repositories not supported")
-    }
-
-    pub fn stash_list(&mut self) -> Result<Vec<StashEntry>> {
-        refs::stash_list(&mut self.repo)
     }
 
     pub fn list_branches(&self) -> Result<Vec<BranchEntry>> {

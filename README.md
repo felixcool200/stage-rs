@@ -14,7 +14,7 @@ stage-rs is made for watching an AI agent work: the agent stages, commits, and r
 - **Auto-refresh** every 2 seconds — the selection follows the file you're looking at as it moves between sections
 - **Worktree switcher** — jump between the main worktree and every linked one
 - **Git log** with full side-by-side commit diffs
-- **Branch and stash lists**
+- **Branch list**
 - **Git blame** annotations inline with diffs
 - **Clipboard yank** — copy file names, hunks, or commit hashes
 - **File search/filter** with `/`
@@ -71,7 +71,6 @@ Unsent comments survive a restart. Sent prompts are Markdown files in `~/.local/
 | `w` | Worktrees — pick one to view |
 | `l` | Git log |
 | `b` | Branches |
-| `s` | Stashes |
 | `r` | Refresh |
 | `T` | Next theme |
 

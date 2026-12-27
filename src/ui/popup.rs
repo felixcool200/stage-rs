@@ -35,9 +35,6 @@ pub fn render(app: &App, frame: &mut Frame) {
         } => {
             render_git_log(frame, entries, *selected, *scroll, theme);
         }
-        Overlay::StashList(state) => {
-            crate::overlays::stash_list::render(state, theme, frame);
-        }
         Overlay::WorktreeList(state) => {
             crate::overlays::worktree_list::render(state, theme, frame);
         }

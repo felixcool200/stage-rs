@@ -6,7 +6,6 @@ use crate::keymap::InputContext;
 use crate::overlays::comment_draft::{CommentDraft, DraftAction};
 use crate::overlays::file_picker::{matches_filter, FilePickerState, PickerAction};
 use crate::overlays::prompt_history::{self, PromptHistoryState};
-use crate::overlays::stash_list::StashListState;
 use crate::overlays::worktree_list::WorktreeListState;
 use crate::review::{self, Comment, Store};
 use crate::syntax::Highlighter;
@@ -128,7 +127,6 @@ pub enum Overlay {
         selected: usize,
         scroll: usize,
     },
-    StashList(StashListState),
     WorktreeList(WorktreeListState),
     BranchList {
         entries: Vec<BranchEntry>,
@@ -192,7 +190,6 @@ pub enum Message {
     ClearFilter,
     // Read-only browsers
     OpenFilePicker,
-    OpenStashList,
     OpenBranchList,
     OpenWorktreeList,
     SwitchWorktree,
@@ -309,11 +306,6 @@ impl App {
                     message: OpenBranchList,
                 });
                 entries.push(WhichKeyEntry {
-                    key: 's',
-                    label: "stash list",
-                    message: OpenStashList,
-                });
-                entries.push(WhichKeyEntry {
                     key: 'r',
                     label: "refresh",
                     message: Refresh,
@@ -408,7 +400,6 @@ impl App {
             // ── Read-only browsers ───────────────────────────────────────
             Message::OpenFilePicker => self.handle_open_file_picker(),
             Message::OpenBranchList => self.handle_open_branch_list(),
-            Message::OpenStashList => self.handle_open_stash_list(),
             Message::OpenWorktreeList => self.handle_open_worktree_list(),
             Message::SwitchWorktree => self.handle_switch_worktree()?,
             Message::OpenGitLog => self.handle_open_git_log(),
@@ -977,14 +968,6 @@ impl App {
         }
     }
 
-    fn handle_open_stash_list(&mut self) {
-        match StashListState::open(&mut self.repo) {
-            Ok(Some(state)) => self.overlay = Overlay::StashList(state),
-            Ok(None) => self.status_message = Some("No stashes".into()),
-            Err(e) => self.status_message = Some(format!("Stash list failed: {e}")),
-        }
-    }
-
     fn handle_open_worktree_list(&mut self) {
         match WorktreeListState::open(&self.repo) {
             Ok(state) => self.overlay = Overlay::WorktreeList(state),
@@ -1206,10 +1189,6 @@ impl App {
                 }
                 return Ok(());
             }
-            Overlay::StashList(state) => {
-                state.move_up();
-                return Ok(());
-            }
             Overlay::WorktreeList(state) => {
                 state.move_up();
                 return Ok(());
@@ -1270,10 +1249,6 @@ impl App {
                         *scroll = selected.saturating_sub(19);
                     }
                 }
-                return Ok(());
-            }
-            Overlay::StashList(state) => {
-                state.move_down();
                 return Ok(());
             }
             Overlay::WorktreeList(state) => {
@@ -2027,35 +2002,6 @@ mod tests {
     }
 
     // ── Read-only browsers ──
-
-    #[test]
-    fn test_open_stash_list_without_stashes() {
-        let tr = TestRepo::with_initial_commit();
-        let mut app = App::new(&tr.path_str()).unwrap();
-        app.update(Message::OpenStashList).unwrap();
-        assert!(!app.overlay.is_active());
-        assert_eq!(app.status_message.as_deref(), Some("No stashes"));
-    }
-
-    #[test]
-    fn test_browse_stash_list() {
-        let mut tr = TestRepo::with_initial_commit();
-        tr.write_file("a.txt", "a\n");
-        tr.stash("first");
-        tr.write_file("b.txt", "b\n");
-        tr.stash("second");
-        let mut app = App::new(&tr.path_str()).unwrap();
-
-        app.update(Message::OpenStashList).unwrap();
-        app.update(Message::MoveDown).unwrap();
-        match &app.overlay {
-            Overlay::StashList(state) => assert_eq!(state.selected, 1),
-            _ => panic!("expected stash list overlay"),
-        }
-
-        app.update(Message::CloseOverlay).unwrap();
-        assert!(!app.overlay.is_active());
-    }
 
     #[test]
     fn test_switch_worktree_shows_its_changes() {

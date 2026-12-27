@@ -35,7 +35,6 @@ pub fn poll_event(app: &App) -> Result<Option<Message>> {
     if app.overlay.is_active() {
         let ctx = match &app.overlay {
             Overlay::GitLog { .. } => InputContext::GitLog,
-            Overlay::StashList { .. } => InputContext::StashList,
             Overlay::WorktreeList { .. } => InputContext::WorktreeList,
             Overlay::BranchList { .. } => InputContext::BranchList,
             Overlay::CommitDetail { .. } => InputContext::CommitDetail,

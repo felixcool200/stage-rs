@@ -40,10 +40,10 @@ When an overlay is active, `event.rs` picks that overlay's `InputContext`; other
 ### Key modules
 
 - **`app.rs`** — Central state (`App` struct), `Message` enum, `Overlay` enum for modal popups, and `DiffState` for diff navigation. This is the largest file and the heart of the app.
-- **`git/`** — All git2 interactions behind a `GitRepo` wrapper, all read-only. `diff.rs` computes side-by-side diffs using the `similar` crate. `log.rs` has commit log, blame, and commit diff. `status.rs` builds the file list. `refs.rs` lists branches and stashes. `worktree.rs` lists the main and linked worktrees. `test_helpers.rs` (cfg(test) only) provides the `TestRepo` fixture used across the suite.
+- **`git/`** — All git2 interactions behind a `GitRepo` wrapper, all read-only. `diff.rs` computes side-by-side diffs using the `similar` crate. `log.rs` has commit log, blame, and commit diff. `status.rs` builds the file list. `refs.rs` lists branches. `worktree.rs` lists the main and linked worktrees. `test_helpers.rs` (cfg(test) only) provides the `TestRepo` fixture used across the suite.
 - **`review.rs`** — `Comment` (line range, quoted code, text), `build_prompt`, and `Store`, which keeps unsent comments as JSON per worktree and sent prompts as Markdown files with metadata on top. `App::new` uses a dummy store in tests; set `app.store` to a temp dir when a test saves anything.
 - **`text_input.rs`** — Multi-line text editing for the comment box.
-- **`overlays/`** — Overlays that own their renderer, and their state where they have any: `comment_draft.rs`, `comment_list.rs`, `file_picker.rs`, `prompt_history.rs`, `stash_list.rs`, `worktree_list.rs`. Other overlays still live inline in `app.rs` / `ui/popup.rs`.
+- **`overlays/`** — Overlays that own their renderer, and their state where they have any: `comment_draft.rs`, `comment_list.rs`, `file_picker.rs`, `prompt_history.rs`, `worktree_list.rs`. Other overlays still live inline in `app.rs` / `ui/popup.rs`.
 - **`keymap.rs`** — Table-driven key resolution with `InputContext` (FileList, DiffView, Select, plus one per overlay) determining which bindings are active. Hint lines in the UI are derived from the same tables.
 - **`ui/`** — Pure rendering. Two-panel layout: file list (30 cols fixed) + side-by-side diff (50/50 split, or only the new side for new and unchanged files). Overlays render on top via `popup.rs`. `diff_view.rs` also renders blame annotations.
 - **`theme.rs`** — Color theme system (default, Dracula). `Theme` struct defines all palette colors and diff backgrounds.
@@ -51,7 +51,7 @@ When an overlay is active, `event.rs` picks that overlay's `InputContext`; other
 
 ### Testing
 
-Tests live in `#[cfg(test)] mod tests` blocks beside the code they exercise. Unit tests on pure functions live in `git/diff.rs`, `keymap.rs`, `review.rs`, `text_input.rs`, and `syntax.rs`. Integration tests in `git/status.rs`, `git/log.rs`, `git/refs.rs`, `git/worktree.rs`, `overlays/`, and `app.rs` drive a real `git2::Repository` via `git/test_helpers.rs::TestRepo` — a `tempfile::TempDir` + `Repository::init` with user config preset. Use `TestRepo::with_initial_commit()` when a test needs an existing HEAD; use `TestRepo::new()` for a repo with no commits yet. Because the app never writes, tests set up repository state themselves: `TestRepo::stash()` creates stashes and `TestRepo::add_worktree()` creates linked worktrees. The TUI rendering layer (`ui/`) has a few tests in `ui.rs`, which draw to a `TestBackend`.
+Tests live in `#[cfg(test)] mod tests` blocks beside the code they exercise. Unit tests on pure functions live in `git/diff.rs`, `keymap.rs`, `review.rs`, `text_input.rs`, and `syntax.rs`. Integration tests in `git/status.rs`, `git/log.rs`, `git/refs.rs`, `git/worktree.rs`, `overlays/`, and `app.rs` drive a real `git2::Repository` via `git/test_helpers.rs::TestRepo` — a `tempfile::TempDir` + `Repository::init` with user config preset. Use `TestRepo::with_initial_commit()` when a test needs an existing HEAD; use `TestRepo::new()` for a repo with no commits yet. Because the app never writes, tests set up repository state themselves: `TestRepo::add_worktree()` creates linked worktrees. The TUI rendering layer (`ui/`) has a few tests in `ui.rs`, which draw to a `TestBackend`.
 
 ### Following external changes
 
@@ -74,7 +74,7 @@ Yank operations pipe text to system clipboard tools (`wl-copy`, `xclip`, or `xse
 ## Special patterns to know
 
 - `main.rs` has `poll_*` functions for the filter and which-key input modes. The main loop dispatches to the right one based on current app state.
-- `Overlay` variants: GitLog, StashList, WorktreeList, BranchList, CommitDetail, CommentList, PromptHistory, FilePicker. Each has an `InputContext` in `keymap.rs` and a renderer in `ui/popup.rs` or `overlays/`.
+- `Overlay` variants: GitLog, WorktreeList, BranchList, CommitDetail, CommentList, PromptHistory, FilePicker. Each has an `InputContext` in `keymap.rs` and a renderer in `ui/popup.rs` or `overlays/`.
 - `DiffLine.content` has tabs expanded for display. Use `source()` for text that leaves the app, and `line_no` for file line numbers; display rows are not file lines.
 - `App.opened_file` is a file from the file picker without changes. While it is set, it is shown instead of the selected entry; moving in the file list clears it.
 - Switching worktree replaces `App.repo` with a `GitRepo` opened at the new path and resets view state.

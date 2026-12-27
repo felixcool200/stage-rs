@@ -18,12 +18,20 @@ pub use status::ChangeKind;
 pub use status::{FileEntry, FileStatus};
 pub use worktree::WorktreeEntry;
 
-/// Short name of the branch HEAD points at, or "(detached)".
+/// Short name of the branch HEAD points at, or "(detached 1234567)".
 fn head_name(repo: &Repository) -> String {
-    repo.head()
-        .ok()
-        .and_then(|h| h.shorthand().map(String::from))
-        .unwrap_or_else(|| "(detached)".into())
+    let name = match repo.head() {
+        Ok(head) if head.is_branch() => head.shorthand().map(String::from),
+        Ok(head) => head
+            .target()
+            .map(|oid| format!("(detached {:.7})", oid.to_string())),
+        // Before the first commit, HEAD names a branch that doesn't exist yet
+        Err(_) => repo.find_reference("HEAD").ok().and_then(|head| {
+            let target = head.symbolic_target()?;
+            Some(target.trim_start_matches("refs/heads/").to_string())
+        }),
+    };
+    name.unwrap_or_else(|| "(unknown)".into())
 }
 
 pub struct GitRepo {
@@ -113,5 +121,28 @@ impl GitRepo {
         self.repo
             .graph_ahead_behind(local_oid, upstream_oid)
             .unwrap_or((0, 0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_helpers::TestRepo;
+
+    #[test]
+    fn test_head_name_on_branch_detached_and_without_commits() {
+        let tr = TestRepo::with_initial_commit();
+        let head = tr.repo.head().unwrap().peel_to_commit().unwrap();
+        tr.repo.branch("agent/fix-1", &head, false).unwrap();
+        tr.repo.set_head("refs/heads/agent/fix-1").unwrap();
+        assert_eq!(head_name(&tr.repo), "agent/fix-1");
+
+        tr.repo.set_head_detached(head.id()).unwrap();
+        let short = &head.id().to_string()[..7];
+        assert_eq!(head_name(&tr.repo), format!("(detached {short})"));
+
+        let empty = TestRepo::new();
+        empty.repo.set_head("refs/heads/trunk").unwrap();
+        assert_eq!(head_name(&empty.repo), "trunk");
     }
 }

@@ -1,28 +1,25 @@
 use crate::theme::Theme;
 use crate::ui::centered_rect;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ratatui::layout::{Constraint, Layout, Position};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
+use std::cmp::Reverse;
 use std::collections::HashSet;
 
-/// Whether `path` contains every word of `filter`, ignoring case.
-fn matches_filter(path: &str, filter: &str) -> bool {
-    let path = path.to_lowercase();
-    filter
-        .to_lowercase()
-        .split_whitespace()
-        .all(|word| path.contains(word))
-}
-
-/// Finds any file in the worktree by typing parts of its path.
+/// Finds any file in the worktree by typing parts of its path, with the same
+/// fuzzy matching as Helix.
 pub struct FilePickerState {
     /// The changed files, then the rest
     files: Vec<String>,
     changed: usize,
     query: String,
+    /// Indexes into `files`, the best match first
+    matches: Vec<usize>,
     selected: usize,
 }
 
@@ -42,6 +39,7 @@ impl FilePickerState {
         let changed = files.len();
         files.extend(tracked.into_iter().filter(|f| !seen.contains(f)));
         Self {
+            matches: (0..files.len()).collect(),
             files,
             changed,
             query: String::new(),
@@ -49,14 +47,24 @@ impl FilePickerState {
         }
     }
 
-    /// Matching files, and whether each has changes.
-    fn matches(&self) -> Vec<(&str, bool)> {
-        self.files
+    fn search(&mut self) {
+        // As in Helix: capitals only matter if you type them
+        let pattern = Pattern::parse(&self.query, CaseMatching::Smart, Normalization::Smart);
+        let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+        let mut buf = Vec::new();
+        let mut scored: Vec<(u32, usize)> = self
+            .files
             .iter()
             .enumerate()
-            .filter(|(_, f)| matches_filter(f, &self.query))
-            .map(|(i, f)| (f.as_str(), i < self.changed))
-            .collect()
+            .filter_map(|(i, file)| {
+                let score = pattern.score(Utf32Str::new(file, &mut buf), &mut matcher)?;
+                Some((score, i))
+            })
+            .collect();
+        // Equal scores keep their order, so changed files stay ahead
+        scored.sort_by_key(|&(score, _)| Reverse(score));
+        self.matches = scored.into_iter().map(|(_, i)| i).collect();
+        self.selected = 0;
     }
 
     pub fn handle_event(&mut self, event: &Event) -> PickerAction {
@@ -71,22 +79,22 @@ impl FilePickerState {
             KeyCode::Esc => return PickerAction::Cancel,
             KeyCode::Char('c') if ctrl => return PickerAction::Cancel,
             KeyCode::Enter => {
-                if let Some((file, _)) = self.matches().get(self.selected) {
-                    return PickerAction::Open(file.to_string());
+                if let Some(&i) = self.matches.get(self.selected) {
+                    return PickerAction::Open(self.files[i].clone());
                 }
             }
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => {
-                let last = self.matches().len().saturating_sub(1);
+                let last = self.matches.len().saturating_sub(1);
                 self.selected = (self.selected + 1).min(last);
             }
             KeyCode::Backspace => {
                 self.query.pop();
-                self.selected = 0;
+                self.search();
             }
             KeyCode::Char(ch) if !ctrl => {
                 self.query.push(ch);
-                self.selected = 0;
+                self.search();
             }
             _ => {}
         }
@@ -97,11 +105,10 @@ impl FilePickerState {
 pub fn render(state: &FilePickerState, theme: &Theme, frame: &mut Frame) {
     let area = centered_rect(80, 70, frame.area());
     frame.render_widget(Clear, area);
-    let matches = state.matches();
     let block = Block::default()
         .title(format!(
-            " Find file ({} of {}, changed first) ",
-            matches.len(),
+            " Find file ({} of {}) ",
+            state.matches.len(),
             state.files.len()
         ))
         .title_bottom(" Type to filter  ↑/↓:navigate  Enter:open  Esc:close ")
@@ -123,20 +130,22 @@ pub fn render(state: &FilePickerState, theme: &Theme, frame: &mut Frame) {
         frame.set_cursor_position(Position::new(cursor_x, query_area.y));
     }
 
-    let items: Vec<ListItem> = matches
-        .iter()
-        .map(|&(file, changed)| {
-            let color = if changed { theme.yellow } else { theme.fg };
-            ListItem::new(file).style(Style::default().fg(color))
-        })
-        .collect();
+    // Only build the rows on screen: a repository can have very many files
+    let height = list_area.height as usize;
+    let top = (state.selected + 1).saturating_sub(height);
+    let visible = state.matches.iter().skip(top).take(height);
+    let items = visible.map(|&i| {
+        let changed = i < state.changed;
+        let color = if changed { theme.yellow } else { theme.fg };
+        ListItem::new(state.files[i].as_str()).style(Style::default().fg(color))
+    });
     let list = List::new(items).highlight_style(
         Style::default()
             .bg(theme.selection_bg)
             .add_modifier(Modifier::BOLD),
     );
     let mut list_state = ListState::default();
-    list_state.select(Some(state.selected));
+    list_state.select(Some(state.selected - top));
     frame.render_stateful_widget(list, list_area, &mut list_state);
 }
 
@@ -150,26 +159,33 @@ mod tests {
         let changed = ["z.rs", "new.rs", "z.rs"].map(String::from);
         let tracked = ["a.rs", "z.rs"].map(String::from);
         let picker = FilePickerState::new(changed.to_vec(), tracked.to_vec());
-        assert_eq!(
-            picker.matches(),
-            [("z.rs", true), ("new.rs", true), ("a.rs", false)]
-        );
+        assert_eq!(picker.files, ["z.rs", "new.rs", "a.rs"]);
+        assert_eq!(picker.changed, 2);
     }
 
     #[test]
-    fn test_matches_filter() {
-        for (filter, expected) in [
-            ("", true),
-            ("main", true),
-            ("rs src", true),
-            ("MAIN", true),
-            ("src lib", false),
+    fn test_fuzzy_search_puts_the_best_match_first() {
+        let files = ["src/ui/status_bar.rs", "src/git/status.rs", "Cargo.toml"].map(String::from);
+        let mut picker = FilePickerState::new(vec![], files.to_vec());
+        for (query, expected) in [
+            (
+                "",
+                vec!["src/ui/status_bar.rs", "src/git/status.rs", "Cargo.toml"],
+            ),
+            ("gitstat", vec!["src/git/status.rs"]),
+            ("stbar", vec!["src/ui/status_bar.rs"]),
+            (
+                "status.rs",
+                vec!["src/git/status.rs", "src/ui/status_bar.rs"],
+            ),
+            ("bar ui", vec!["src/ui/status_bar.rs"]),
+            ("cargo", vec!["Cargo.toml"]),
+            ("CARGO", vec![]),
         ] {
-            assert_eq!(
-                matches_filter("src/Main.rs", filter),
-                expected,
-                "{filter:?}"
-            );
+            picker.query = query.into();
+            picker.search();
+            let found: Vec<_> = picker.matches.iter().map(|&i| &picker.files[i]).collect();
+            assert_eq!(found, expected, "{query:?}");
         }
     }
 

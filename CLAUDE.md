@@ -67,7 +67,8 @@ Prompts are copied by piping them to system clipboard tools (`wl-copy`, `xclip`,
 - **similar 2** — Text diffing engine (with `text` feature)
 - **color-eyre 0.6** — Error handling
 - **serde 1** + **serde_json 1** — Storage of unsent review comments
-- **syntect 5** — Syntax highlighting (default syntaxes/themes, regex-onig backend)
+- **syntect 5** — Syntax highlighting (default syntaxes/themes, regex-onig backend). Slow, so `syntax.rs` caches the colours of each line; every key press redraws the screen.
+- **nucleo-matcher 0.3** — Fuzzy matching in the file picker, the same as in Helix
 - `instability` pinned to 0.3.7 in Cargo.lock for rustc 1.87 compatibility
 
 ## Special patterns to know

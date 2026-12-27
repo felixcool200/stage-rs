@@ -16,7 +16,7 @@ stage-rs is made for watching an AI agent work: the agent stages, commits, and r
 - **Git log** with full side-by-side commit diffs
 - **Go to definition** — open `$EDITOR` at the line you are on, look things up there, and quit to come back to the review
 - **Git blame** annotations inline with diffs
-- **Find any file** with `/`, changed or not
+- **Find any file** with `/`, changed or not, with the same fuzzy search as Helix
 - **Context-sensitive commands** via Space (which-key style popup)
 
 ## Install

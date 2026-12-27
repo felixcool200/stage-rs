@@ -1,5 +1,5 @@
 use crate::app::{App, DiffState, Panel};
-use crate::git::{DiffLine, DiffLineKind};
+use crate::git::{DiffLine, DiffLineKind, DiffSource};
 use crate::syntax;
 use crate::theme::Theme;
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
@@ -108,7 +108,11 @@ pub fn render_right(app: &App, frame: &mut Frame, area: Rect) {
         Some(ds) => {
             // A new or unchanged file is shown alone, so there is no before
             let side = if ds.is_one_sided() { "" } else { "After: " };
-            let staged = if ds.is_staged { " (staged)" } else { "" };
+            let staged = if ds.source == DiffSource::Staged {
+                " (staged)"
+            } else {
+                ""
+            };
             let mode_info = if ds.hunks.is_empty() {
                 String::new()
             } else {
@@ -200,9 +204,10 @@ fn line_number(app: &App, ds: &DiffState, row: usize, dl: &DiffLine) -> String {
         return " ".repeat(5);
     };
     let is_left = std::ptr::eq(dl, &ds.left_lines[row]);
-    let commented = app.comments.iter().any(|c| {
-        c.removed == is_left && c.covers(&ds.file_path, &ds.left_lines[row], &ds.right_lines[row])
-    });
+    let commented = app
+        .comments
+        .iter()
+        .any(|c| c.removed == is_left && c.covers(ds, row));
     format!("{n:>4}{}", if commented { '●' } else { ' ' })
 }
 

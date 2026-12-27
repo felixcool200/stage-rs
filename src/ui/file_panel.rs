@@ -51,7 +51,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         }
 
         let status_color = match &entry.status {
-            FileStatus::Staged(_) => app.theme.green,
+            FileStatus::Staged(_) | FileStatus::Committed(_) => app.theme.green,
             FileStatus::Unstaged(_) => app.theme.yellow,
             FileStatus::Conflict => app.theme.red,
             FileStatus::Untracked => app.theme.gray,
@@ -66,7 +66,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
             String::new()
         };
 
-        let comments = match app.comments.iter().filter(|c| c.path == entry.path).count() {
+        let comments = match app.comment_count(&entry.path) {
             0 => String::new(),
             n => format!("●{n} "),
         };

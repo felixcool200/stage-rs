@@ -1,5 +1,5 @@
 use color_eyre::Result;
-use git2::{DiffOptions, Repository, Status, StatusOptions};
+use git2::{Delta, DiffOptions, Oid, Repository, Status, StatusOptions};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -16,6 +16,8 @@ pub enum FileStatus {
     Unstaged(ChangeKind),
     Conflict,
     Untracked,
+    /// Changed by the commit being viewed
+    Committed(ChangeKind),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,12 +35,13 @@ impl FileStatus {
             FileStatus::Unstaged(_) => 1,
             FileStatus::Staged(_) => 2,
             FileStatus::Untracked => 3,
+            FileStatus::Committed(_) => 4,
         }
     }
 
     pub fn short_label(&self) -> &str {
         match self {
-            FileStatus::Staged(k) | FileStatus::Unstaged(k) => match k {
+            FileStatus::Staged(k) | FileStatus::Unstaged(k) | FileStatus::Committed(k) => match k {
                 ChangeKind::Modified => "M",
                 ChangeKind::Added => "A",
                 ChangeKind::Deleted => "D",
@@ -55,6 +58,7 @@ impl FileStatus {
             FileStatus::Unstaged(_) => "Changes",
             FileStatus::Untracked => "Untracked",
             FileStatus::Staged(_) => "Staged Changes",
+            FileStatus::Committed(_) => "Commit",
         }
     }
 }
@@ -175,7 +179,7 @@ pub fn get_file_statuses(repo: &Repository) -> Result<Vec<FileEntry>> {
         let stats_map = match &entry.status {
             FileStatus::Staged(_) => &staged_stats,
             FileStatus::Unstaged(_) | FileStatus::Untracked => &unstaged_stats,
-            FileStatus::Conflict => &unstaged_stats,
+            FileStatus::Conflict | FileStatus::Committed(_) => &unstaged_stats,
         };
         if let Some((ins, del)) = stats_map.get(entry.path.as_str()) {
             entry.insertions = *ins;
@@ -184,6 +188,32 @@ pub fn get_file_statuses(repo: &Repository) -> Result<Vec<FileEntry>> {
     }
 
     Ok(entries)
+}
+
+/// The files a commit changed, compared to its first parent.
+pub fn get_commit_files(repo: &Repository, commit: Oid) -> Result<Vec<FileEntry>> {
+    let commit = repo.find_commit(commit)?;
+    let parent = commit.parent(0).ok().map(|p| p.tree()).transpose()?;
+    let diff = repo.diff_tree_to_tree(parent.as_ref(), Some(&commit.tree()?), None)?;
+    let mut stats = HashMap::new();
+    collect_diff_stats(&diff, &mut stats);
+    let files = diff.deltas().filter_map(|delta| {
+        let path = delta.new_file().path().or(delta.old_file().path())?;
+        let path = path.to_string_lossy().into_owned();
+        let (insertions, deletions) = stats.get(&path).copied().unwrap_or_default();
+        let kind = match delta.status() {
+            Delta::Added => ChangeKind::Added,
+            Delta::Deleted => ChangeKind::Deleted,
+            _ => ChangeKind::Modified,
+        };
+        Some(FileEntry {
+            path,
+            status: FileStatus::Committed(kind),
+            insertions,
+            deletions,
+        })
+    });
+    Ok(files.collect())
 }
 
 fn diff_stats_index_to_head(repo: &Repository) -> HashMap<String, (usize, usize)> {
@@ -408,7 +438,12 @@ mod tests {
             FileStatus::Unstaged(ChangeKind::Modified)
         );
         // Like git, show the link itself rather than what it points to
-        let (old, new) = crate::git::diff::get_diff_content(&tr.repo, "hello.txt", false).unwrap();
+        let (old, new) = crate::git::diff::get_diff_content(
+            &tr.repo,
+            "hello.txt",
+            crate::git::DiffSource::WorkingTree,
+        )
+        .unwrap();
         assert_eq!((old.as_str(), new.as_str()), ("hello\n", "missing-target"));
 
         let mut index = tr.repo.index().unwrap();
@@ -417,5 +452,37 @@ mod tests {
         let entries = get_file_statuses(&tr.repo).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].status, FileStatus::Staged(ChangeKind::Modified));
+    }
+    #[test]
+    fn test_get_commit_files() {
+        let tr = TestRepo::with_initial_commit();
+        let head = || tr.repo.head().unwrap().target().unwrap();
+        let files = |commit| {
+            let files = get_commit_files(&tr.repo, commit).unwrap();
+            let describe = |f: &FileEntry| {
+                let label = f.status.short_label();
+                format!("{label} {} +{} -{}", f.path, f.insertions, f.deletions)
+            };
+            files.iter().map(describe).collect::<Vec<_>>()
+        };
+        assert_eq!(files(head()), ["A hello.txt +1 -0"], "no parent");
+
+        tr.add_and_commit("src/new.rs", "a\nb\n", "add");
+        assert_eq!(files(head()), ["A src/new.rs +2 -0"]);
+        tr.add_and_commit("src/new.rs", "a\nc\nd\n", "edit");
+        assert_eq!(files(head()), ["M src/new.rs +2 -1"]);
+
+        let mut index = tr.repo.index().unwrap();
+        index
+            .remove_path(std::path::Path::new("src/new.rs"))
+            .unwrap();
+        index.write().unwrap();
+        let tree = tr.repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = tr.repo.signature().unwrap();
+        let parent = tr.repo.find_commit(head()).unwrap();
+        tr.repo
+            .commit(Some("HEAD"), &sig, &sig, "delete", &tree, &[&parent])
+            .unwrap();
+        assert_eq!(files(head()), ["D src/new.rs +0 -3"]);
     }
 }

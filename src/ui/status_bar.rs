@@ -22,6 +22,19 @@ pub fn render_header(app: &App, frame: &mut Frame, area: Rect) {
         n => format!(" ●{n} to send "),
     };
 
+    let (shown, shown_color, keys) = match &app.commit {
+        Some(c) => (
+            format!(" commit {} {:.60} ", c.hash, c.message),
+            app.theme.magenta,
+            "  q: back to your changes ",
+        ),
+        None => (
+            format!(" {file_count} changes "),
+            app.theme.fg_dim,
+            "  Space: commands  Space q: quit ",
+        ),
+    };
+
     let line = Line::from(vec![
         Span::styled(
             format!(" {worktree} "),
@@ -37,15 +50,9 @@ pub fn render_header(app: &App, frame: &mut Frame, area: Rect) {
                 .bg(app.theme.cyan)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            format!(" {file_count} changes "),
-            Style::default().fg(app.theme.fg).bg(app.theme.fg_dim),
-        ),
+        Span::styled(shown, Style::default().fg(app.theme.fg).bg(shown_color)),
         Span::styled(review, Style::default().fg(app.theme.yellow)),
-        Span::styled(
-            "  Space: commands  Space q: quit ",
-            Style::default().fg(app.theme.fg_dim),
-        ),
+        Span::styled(keys, Style::default().fg(app.theme.fg_dim)),
     ]);
 
     frame.render_widget(

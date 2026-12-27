@@ -1,5 +1,7 @@
 use crate::clipboard::copy_to_clipboard;
-use crate::git::{self, BlameLine, DiffLine, FileEntry, FileStatus, GitRepo, Hunk, LogEntry};
+use crate::git::{
+    self, BlameLine, DiffLine, DiffSource, FileEntry, FileStatus, GitRepo, Hunk, LogEntry,
+};
 use crate::keymap::InputContext;
 use crate::overlays::comment_draft::{CommentDraft, DraftAction};
 use crate::overlays::file_picker::{FilePickerState, PickerAction};
@@ -7,7 +9,7 @@ use crate::overlays::prompt_history::{self, PromptHistoryState};
 use crate::review::{self, Comment, Store};
 use crate::syntax::Highlighter;
 use crate::theme::Theme;
-use color_eyre::Result;
+use color_eyre::{eyre::ensure, Result};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -19,6 +21,8 @@ const NO_COMMENTS: &str = "No review comments (Enter on a diff to select lines)"
 
 pub struct App {
     pub repo: GitRepo,
+    /// The commit whose files are shown (None = the uncommitted changes)
+    pub commit: Option<LogEntry>,
     pub file_entries: Vec<FileEntry>,
     pub selected_index: usize,
     /// A file opened with the file picker, shown instead of the selected entry.
@@ -35,7 +39,7 @@ pub struct App {
     pub overlay: Overlay,
     /// Blame annotations for the current file (None = blame not loaded)
     pub blame_data: Option<Vec<BlameLine>>,
-    /// File and HEAD commit that `blame_data` was loaded for
+    /// File and commit that `blame_data` was loaded for
     pub blame_source: Option<(String, Option<git2::Oid>)>,
     pub show_blame: bool,
     /// Which-key popup entries (None = popup closed)
@@ -46,10 +50,10 @@ pub struct App {
     pub theme: Theme,
     /// Terminal height in rows (updated each frame by main loop)
     pub term_height: usize,
-    /// Large file that was skipped during auto-load (path, size_bytes, is_staged)
-    pub large_file_skipped: Option<(String, u64, bool)>,
-    /// Large file the user chose to load anyway (path, is_staged)
-    pub large_file_approved: Option<(String, bool)>,
+    /// Large file that was skipped during auto-load (path, size_bytes, source)
+    pub large_file_skipped: Option<(String, u64, DiffSource)>,
+    /// Large file the user chose to load anyway (path, source)
+    pub large_file_approved: Option<(String, DiffSource)>,
     /// Where review comments and sent prompts are kept (outside the repository)
     pub store: Store,
     /// Review comments on this worktree that haven't been sent yet
@@ -71,8 +75,7 @@ pub struct DiffState {
     pub max_scroll: usize,
     /// Last known viewport height (updated during render)
     pub viewport_height: usize,
-    /// Whether this diff is for a staged file (HEAD vs index)
-    pub is_staged: bool,
+    pub source: DiffSource,
     /// Horizontal scroll offset (columns)
     pub h_scroll: usize,
     /// Hash of the old and new content, to skip diffing unchanged files
@@ -131,20 +134,6 @@ pub enum Overlay {
     GitLog {
         entries: Vec<LogEntry>,
         selected: usize,
-        scroll: usize,
-    },
-    CommitDetail {
-        hash: String,
-        message: String,
-        left_lines: Vec<crate::git::DiffLine>,
-        right_lines: Vec<crate::git::DiffLine>,
-        hunks: Vec<crate::git::Hunk>,
-        current_hunk: usize,
-        file_extensions: Vec<Option<String>>,
-        scroll: usize,
-        viewport_height: usize,
-        log_entries: Vec<LogEntry>,
-        log_selected: usize,
     },
     /// Unsent review comments (the list itself is `App::comments`)
     CommentList {
@@ -189,11 +178,8 @@ pub enum Message {
     // Read-only browsers
     OpenFilePicker,
     OpenGitLog,
-    ViewCommitDetail,
-    PrevCommitDetail,
-    NextCommitDetail,
-    PrevHunkCommitDetail,
-    NextHunkCommitDetail,
+    ViewCommit,
+    CloseCommit,
     // Which-key
     OpenWhichKey,
     // Review
@@ -232,6 +218,7 @@ impl App {
 
         let mut app = Self {
             repo,
+            commit: None,
             file_entries,
             selected_index: 0,
             opened_file: None,
@@ -275,6 +262,15 @@ impl App {
         self.file_entries.get(self.selected_index)
     }
 
+    /// Unsent comments on a file in the list.
+    pub fn comment_count(&self, path: &str) -> usize {
+        let commit = self.commit.as_ref().map(|c| c.oid.to_string());
+        self.comments
+            .iter()
+            .filter(|c| c.path == path && c.commit == commit)
+            .count()
+    }
+
     pub fn build_which_key_entries(&self) -> Vec<WhichKeyEntry> {
         use Message::*;
         let in_diff = self.active_panel == Panel::DiffView;
@@ -305,7 +301,7 @@ impl App {
             Message::OpenWhichKey => self.which_key = Some(self.build_which_key_entries()),
             Message::CycleTheme => self.handle_cycle_theme(),
             Message::Quit => self.handle_quit(),
-            Message::CloseOverlay => self.handle_close_overlay(),
+            Message::CloseOverlay => self.overlay = Overlay::None,
             Message::Refresh => self.handle_refresh()?,
             Message::AutoRefresh => {
                 self.handle_refresh()?;
@@ -338,13 +334,12 @@ impl App {
             Message::OpenFilePicker => self.handle_open_file_picker(),
             Message::OpenGitLog => self.handle_open_git_log(),
 
-            // ── Commit detail ────────────────────────────────────────────
-            Message::ViewCommitDetail => self.handle_view_commit_detail(),
-            Message::PrevCommitDetail | Message::NextCommitDetail => {
-                self.handle_navigate_commit_detail(matches!(msg, Message::NextCommitDetail))?;
+            Message::ViewCommit => self.handle_view_commit()?,
+            Message::CloseCommit => {
+                if self.commit.is_some() {
+                    self.show_files_of(None)?;
+                }
             }
-            Message::PrevHunkCommitDetail => self.handle_prev_hunk_commit_detail(),
-            Message::NextHunkCommitDetail => self.handle_next_hunk_commit_detail(),
 
             // ── Review ───────────────────────────────────────────────────
             Message::StartSelect => self.handle_start_select(),
@@ -384,21 +379,6 @@ impl App {
         }
     }
 
-    fn handle_close_overlay(&mut self) {
-        if let Overlay::CommitDetail {
-            log_entries,
-            log_selected,
-            ..
-        } = std::mem::replace(&mut self.overlay, Overlay::None)
-        {
-            self.overlay = Overlay::GitLog {
-                entries: log_entries,
-                selected: log_selected,
-                scroll: 0,
-            };
-        }
-    }
-
     /// The repository can change or vanish under the viewer at any time, so a
     /// failed refresh is shown in the status bar. Returning it would exit the app.
     fn handle_refresh(&mut self) -> Result<()> {
@@ -410,6 +390,7 @@ impl App {
                 return Ok(());
             }
             self.status_message = Some("This worktree no longer exists (Space, q to quit)".into());
+            self.commit = None;
             self.file_entries.clear();
             self.selected_index = 0;
             self.active_panel = Panel::FileList;
@@ -476,8 +457,8 @@ impl App {
     }
 
     fn handle_load_large_file(&mut self) -> Result<()> {
-        if let Some((path, _, staged)) = self.large_file_skipped.take() {
-            self.large_file_approved = Some((path, staged));
+        if let Some((path, _, source)) = self.large_file_skipped.take() {
+            self.large_file_approved = Some((path, source));
             self.load_selected_diff()?;
         }
         Ok(())
@@ -492,9 +473,9 @@ impl App {
             self.blame_source = None;
             self.status_message = Some("Blame off".into());
         } else if let Some(ds) = &self.diff_state {
-            let path = ds.file_path.clone();
+            let (path, source) = (ds.file_path.clone(), ds.source);
             self.blame_source = None;
-            self.load_blame(&path);
+            self.load_blame(&path, source);
             if self.blame_data.is_some() {
                 self.show_blame = true;
                 self.status_message = Some("Blame on".into());
@@ -504,14 +485,18 @@ impl App {
         }
     }
 
-    /// Load blame for `path`, unless it is loaded and HEAD hasn't moved since.
-    fn load_blame(&mut self, path: &str) {
-        let source = Some((path.to_string(), self.repo.head_oid()));
-        if self.blame_source == source {
+    /// Load blame for the old side of a diff, unless it is already loaded.
+    fn load_blame(&mut self, path: &str, source: DiffSource) {
+        let at = match source {
+            DiffSource::Commit(commit) => self.repo.first_parent(commit),
+            _ => self.repo.head_oid(),
+        };
+        let blame_source = Some((path.to_string(), at));
+        if self.blame_source == blame_source {
             return;
         }
-        self.blame_source = source;
-        self.blame_data = match self.repo.get_blame(path) {
+        self.blame_source = blame_source;
+        self.blame_data = match self.repo.get_blame(path, at) {
             Ok(data) => Some(data),
             Err(e) => {
                 self.status_message = Some(format!("Blame failed: {e}"));
@@ -565,7 +550,11 @@ impl App {
         self.diff_state
             .as_ref()
             .and_then(|ds| Comment::on_rows(ds, ds.selection?.rows()))
-            .map(|c| c.label())
+            .map(|mut c| {
+                // The header already says which commit is shown
+                c.commit = None;
+                c.label()
+            })
             .unwrap_or_default()
     }
 
@@ -778,14 +767,23 @@ impl App {
         let Some(comment) = self.selected_comment().cloned() else {
             return Ok(());
         };
+        let commit = match &comment.commit {
+            None => None,
+            Some(hash) => match self.repo.find_commit(hash) {
+                Ok(commit) => Some(commit),
+                Err(e) => {
+                    self.status_message = Some(format!("Cannot open the commit: {e}"));
+                    return Ok(());
+                }
+            },
+        };
         self.overlay = Overlay::None;
+        if commit.as_ref().map(|c| c.oid) != self.commit.as_ref().map(|c| c.oid) {
+            self.show_files_of(commit)?;
+        }
         self.open_file(comment.path.clone())?;
         if let Some(ds) = &mut self.diff_state {
-            let row = ds
-                .left_lines
-                .iter()
-                .zip(&ds.right_lines)
-                .position(|(l, r)| comment.covers(&comment.path, l, r));
+            let row = (0..ds.left_lines.len()).find(|&row| comment.covers(ds, row));
             match row {
                 Some(row) => {
                     ds.scroll = row.saturating_sub(ds.viewport_height / 3);
@@ -893,10 +891,12 @@ impl App {
     fn handle_open_git_log(&mut self) {
         match self.repo.get_log(100) {
             Ok(entries) => {
+                // Continue from the commit that was opened last
+                let viewed = self.commit.as_ref().map(|c| c.oid);
+                let selected = entries.iter().position(|e| Some(e.oid) == viewed);
                 self.overlay = Overlay::GitLog {
                     entries,
-                    selected: 0,
-                    scroll: 0,
+                    selected: selected.unwrap_or(0),
                 };
             }
             Err(e) => {
@@ -905,169 +905,51 @@ impl App {
         }
     }
 
-    // ── Commit detail handlers ───────────────────────────────────────────────
-
-    fn handle_view_commit_detail(&mut self) {
-        if let Overlay::GitLog {
-            entries, selected, ..
-        } = &self.overlay
-        {
-            let selected = *selected;
-            if let Some(entry) = entries.get(selected) {
-                let hash = entry.hash.clone();
-                let message = entry.message.clone();
-                match self.repo.get_commit_diff_sides(&hash) {
-                    Ok(result) => {
-                        let log_entries = if let Overlay::GitLog { entries, .. } =
-                            std::mem::replace(&mut self.overlay, Overlay::None)
-                        {
-                            entries
-                        } else {
-                            unreachable!()
-                        };
-                        let viewport = (self.term_height * 80 / 100).saturating_sub(2);
-                        let offset = viewport / 3;
-                        let initial_scroll = result
-                            .hunks
-                            .first()
-                            .map(|h| h.display_start.saturating_sub(offset))
-                            .unwrap_or(0);
-                        self.overlay = Overlay::CommitDetail {
-                            hash,
-                            message,
-                            left_lines: result.left_lines,
-                            right_lines: result.right_lines,
-                            hunks: result.hunks,
-                            current_hunk: 0,
-                            file_extensions: result.file_extensions,
-                            scroll: initial_scroll,
-                            viewport_height: viewport,
-                            log_entries,
-                            log_selected: selected,
-                        };
-                    }
-                    Err(e) => {
-                        self.status_message = Some(format!("Diff failed: {e}"));
-                    }
-                }
-            }
-        }
+    fn handle_view_commit(&mut self) -> Result<()> {
+        let Overlay::GitLog { entries, selected } = &self.overlay else {
+            return Ok(());
+        };
+        let commit = entries.get(*selected).cloned();
+        self.show_files_of(commit)
     }
 
-    fn handle_navigate_commit_detail(&mut self, forward: bool) -> Result<()> {
-        if let Overlay::CommitDetail {
-            ref log_entries,
-            log_selected,
-            ..
-        } = self.overlay
-        {
-            let new_idx = if forward {
-                if log_selected + 1 >= log_entries.len() {
-                    return Ok(());
-                }
-                log_selected + 1
-            } else {
-                if log_selected == 0 {
-                    return Ok(());
-                }
-                log_selected - 1
-            };
-            let hash = log_entries[new_idx].hash.clone();
-            let message = log_entries[new_idx].message.clone();
-            match self.repo.get_commit_diff_sides(&hash) {
-                Ok(result) => {
-                    let log_entries = if let Overlay::CommitDetail { log_entries, .. } =
-                        std::mem::replace(&mut self.overlay, Overlay::None)
-                    {
-                        log_entries
-                    } else {
-                        unreachable!()
-                    };
-                    let viewport = (self.term_height * 80 / 100).saturating_sub(2);
-                    let offset = viewport / 3;
-                    let initial_scroll = result
-                        .hunks
-                        .first()
-                        .map(|h| h.display_start.saturating_sub(offset))
-                        .unwrap_or(0);
-                    self.overlay = Overlay::CommitDetail {
-                        hash,
-                        message,
-                        left_lines: result.left_lines,
-                        right_lines: result.right_lines,
-                        hunks: result.hunks,
-                        current_hunk: 0,
-                        file_extensions: result.file_extensions,
-                        scroll: initial_scroll,
-                        viewport_height: viewport,
-                        log_entries,
-                        log_selected: new_idx,
-                    };
-                }
-                Err(e) => {
-                    self.status_message = Some(format!("Diff failed: {e}"));
-                }
+    /// Fill the file list with a commit's files, or with the uncommitted
+    /// changes.
+    fn show_files_of(&mut self, commit: Option<LogEntry>) -> Result<()> {
+        let files = match &commit {
+            Some(commit) => self.repo.get_commit_files(commit.oid),
+            None => self.repo.get_file_statuses(),
+        };
+        let files = match files {
+            Ok(files) => files,
+            Err(e) => {
+                self.status_message = Some(format!("Cannot list files: {e}"));
+                return Ok(());
             }
-        }
-        Ok(())
-    }
-
-    fn handle_prev_hunk_commit_detail(&mut self) {
-        if let Overlay::CommitDetail {
-            ref hunks,
-            ref mut current_hunk,
-            ref mut scroll,
-            viewport_height,
-            ..
-        } = self.overlay
-        {
-            if !hunks.is_empty() && *current_hunk > 0 {
-                *current_hunk -= 1;
-                let offset = viewport_height / 3;
-                *scroll = hunks[*current_hunk].display_start.saturating_sub(offset);
-            }
-        }
-    }
-
-    fn handle_next_hunk_commit_detail(&mut self) {
-        if let Overlay::CommitDetail {
-            ref hunks,
-            ref mut current_hunk,
-            ref mut scroll,
-            viewport_height,
-            ..
-        } = self.overlay
-        {
-            if !hunks.is_empty() && *current_hunk + 1 < hunks.len() {
-                *current_hunk += 1;
-                let offset = viewport_height / 3;
-                *scroll = hunks[*current_hunk].display_start.saturating_sub(offset);
-            }
-        }
+        };
+        // Back from a commit, stay on the file if it has changed again
+        let same_file = match (&commit, self.selected_file_entry()) {
+            (None, Some(entry)) => files.iter().position(|f| f.path == entry.path),
+            _ => None,
+        };
+        self.commit = commit;
+        self.file_entries = files;
+        self.selected_index = same_file.unwrap_or(0);
+        self.opened_file = None;
+        self.overlay = Overlay::None;
+        self.active_panel = Panel::FileList;
+        self.status_message = None;
+        self.load_selected_diff()
     }
 
     fn handle_move_up(&mut self) -> Result<()> {
         match &mut self.overlay {
-            Overlay::GitLog {
-                selected, scroll, ..
-            } => {
-                if *selected > 0 {
-                    *selected -= 1;
-                    if *selected < *scroll {
-                        *scroll = *selected;
-                    }
-                }
-                return Ok(());
-            }
-            Overlay::CommentList { selected }
+            Overlay::GitLog { selected, .. }
+            | Overlay::CommentList { selected }
             | Overlay::PromptHistory(PromptHistoryState { selected, .. }) => {
                 if *selected > 0 {
                     *selected -= 1;
                 }
-                return Ok(());
-            }
-            Overlay::CommitDetail { scroll, .. } => {
-                *scroll = scroll.saturating_sub(1);
                 return Ok(());
             }
             // Gets its keys through handle_text_event
@@ -1087,16 +969,9 @@ impl App {
 
     fn handle_move_down(&mut self) -> Result<()> {
         match &mut self.overlay {
-            Overlay::GitLog {
-                entries,
-                selected,
-                scroll,
-            } => {
+            Overlay::GitLog { entries, selected } => {
                 if *selected < entries.len().saturating_sub(1) {
                     *selected += 1;
-                    if *selected >= *scroll + 20 {
-                        *scroll = selected.saturating_sub(19);
-                    }
                 }
                 return Ok(());
             }
@@ -1109,14 +984,6 @@ impl App {
             Overlay::PromptHistory(PromptHistoryState { entries, selected }) => {
                 if *selected < entries.len().saturating_sub(1) {
                     *selected += 1;
-                }
-                return Ok(());
-            }
-            Overlay::CommitDetail {
-                left_lines, scroll, ..
-            } => {
-                if *scroll < left_lines.len().saturating_sub(1) {
-                    *scroll += 1;
                 }
                 return Ok(());
             }
@@ -1148,6 +1015,12 @@ impl App {
     }
 
     fn refresh(&mut self) -> Result<()> {
+        if self.commit.is_some() {
+            // The files of a commit stay the same, but the worktree can vanish
+            ensure!(self.repo.workdir().exists(), "the worktree is gone");
+            self.branch_name = self.repo.branch_name();
+            return Ok(());
+        }
         // Track the selection by file rather than position: staging or
         // committing reorders the list, and the viewer should stay put.
         let prev = self
@@ -1200,33 +1073,30 @@ impl App {
     }
 
     /// Estimate the size of a file for the large-file check.
-    /// Uses the working-tree file size for unstaged files, or the index blob size for staged files.
-    fn estimate_file_size(&self, path: &str, staged: bool) -> u64 {
-        if staged {
-            // Check index blob size
-            if let Ok(index) = self.repo.repo.index() {
-                if let Some(entry) = index.get_path(Path::new(path), 0) {
-                    return entry.file_size as u64;
-                }
+    fn estimate_file_size(&self, path: &str, source: DiffSource) -> u64 {
+        match source {
+            DiffSource::Staged => {
+                let index = self.repo.repo.index().ok();
+                let entry = index.and_then(|index| index.get_path(Path::new(path), 0));
+                entry.map_or(0, |entry| entry.file_size as u64)
             }
-            0
-        } else {
-            let full_path = self.repo.workdir().join(path);
-            std::fs::symlink_metadata(&full_path)
-                .map(|m| m.len())
-                .unwrap_or(0)
+            DiffSource::Commit(commit) => self.repo.commit_file_size(commit, path),
+            DiffSource::WorkingTree => std::fs::symlink_metadata(self.repo.workdir().join(path))
+                .map_or(0, |metadata| metadata.len()),
         }
     }
 
     fn load_selected_diff(&mut self) -> Result<()> {
         self.large_file_skipped = None;
-        let (path, status) = if let Some(path) = &self.opened_file {
-            (
-                path.clone(),
-                FileStatus::Unstaged(git::ChangeKind::Modified),
-            )
+        let (path, source) = if let Some(path) = &self.opened_file {
+            (path.clone(), DiffSource::WorkingTree)
         } else if let Some(entry) = self.selected_file_entry() {
-            (entry.path.clone(), entry.status.clone())
+            let source = match (&self.commit, &entry.status) {
+                (Some(commit), _) => DiffSource::Commit(commit.oid),
+                (None, FileStatus::Staged(_)) => DiffSource::Staged,
+                _ => DiffSource::WorkingTree,
+            };
+            (entry.path.clone(), source)
         } else {
             // Nothing selected (e.g. every change was committed) — drop stale views
             self.diff_state = None;
@@ -1234,40 +1104,39 @@ impl App {
         };
 
         if self.show_blame {
-            self.load_blame(&path);
+            self.load_blame(&path, source);
         }
-
-        let staged = matches!(status, FileStatus::Staged(_));
 
         // Check file size before loading to avoid freezing on huge files. The
         // approval lasts until another file is opened.
-        let approved = self.large_file_approved.take() == Some((path.clone(), staged));
-        let file_size = self.estimate_file_size(&path, staged);
+        let approved = self.large_file_approved.take() == Some((path.clone(), source));
+        let file_size = self.estimate_file_size(&path, source);
         if approved {
-            self.large_file_approved = Some((path.clone(), staged));
+            self.large_file_approved = Some((path.clone(), source));
         } else if file_size > LARGE_FILE_THRESHOLD {
             self.diff_state = None;
-            self.large_file_skipped = Some((path, file_size, staged));
+            self.large_file_skipped = Some((path, file_size, source));
             return Ok(());
         }
 
-        match self.repo.get_diff_content(&path, staged) {
+        match self.repo.get_diff_content(&path, source) {
             Ok((old, new)) => {
                 let mut hasher = DefaultHasher::new();
                 (&old, &new).hash(&mut hasher);
                 let content_hash = hasher.finish();
                 // Auto-refresh gets here every 2s; diffing is the slow part
                 if self.diff_state.as_ref().is_some_and(|ds| {
-                    ds.content_hash == content_hash
-                        && ds.file_path == path
-                        && ds.is_staged == staged
+                    ds.content_hash == content_hash && ds.file_path == path && ds.source == source
                 }) {
                     return Ok(());
                 }
                 let (left_lines, right_lines, hunks) = git::compute_diff(&old, &new);
                 let max_scroll = left_lines.len().max(right_lines.len());
                 // Preserve scroll position when reloading the same file
-                let prev = self.diff_state.as_ref().filter(|ds| ds.file_path == path);
+                let prev = self
+                    .diff_state
+                    .as_ref()
+                    .filter(|ds| ds.file_path == path && ds.source.commit() == source.commit());
                 let prev_hunk = prev
                     .map(|ds| ds.current_hunk.min(hunks.len().saturating_sub(1)))
                     .unwrap_or(0);
@@ -1290,7 +1159,7 @@ impl App {
                     scroll,
                     max_scroll,
                     viewport_height: prev_viewport,
-                    is_staged: staged,
+                    source,
                     h_scroll: prev_h_scroll,
                     content_hash,
                     selection: None,
@@ -1366,7 +1235,6 @@ mod tests {
         assert!(Overlay::GitLog {
             entries: Vec::new(),
             selected: 0,
-            scroll: 0,
         }
         .is_active());
     }
@@ -1396,7 +1264,7 @@ mod tests {
             scroll: 0,
             max_scroll: 1000,
             viewport_height: 30,
-            is_staged: false,
+            source: DiffSource::WorkingTree,
             h_scroll: 0,
             content_hash: 0,
             selection: None,
@@ -1508,7 +1376,7 @@ mod tests {
         assert!(matches!(entry.status, FileStatus::Staged(_)));
         let ds = app.diff_state.as_ref().unwrap();
         assert_eq!(ds.file_path, "a.txt");
-        assert!(ds.is_staged);
+        assert_eq!(ds.source, DiffSource::Staged);
     }
 
     #[test]
@@ -2005,6 +1873,106 @@ mod tests {
         let other = review_app(&wt_path.to_string_lossy(), &data);
         assert!(other.comments.is_empty());
         assert_eq!(review_app(&tr.path_str(), &data).comments.len(), 1);
+    }
+
+    #[test]
+    fn test_review_a_commit() {
+        let tr = TestRepo::with_initial_commit();
+        tr.add_and_commit("a.rs", "one\n", "Add a");
+        tr.add_and_commit("a.rs", "one\ntwo\n", "Extend a");
+        let commit = tr.repo.head().unwrap().target().unwrap().to_string();
+        tr.add_and_commit("b.rs", "b\n", "Add b");
+        tr.write_file("a.rs", "one\ntwo\nthree\n");
+        let data = tempfile::TempDir::new().unwrap();
+        let mut app = review_app(&tr.path_str(), &data);
+        let commented_rows = |app: &App| {
+            let ds = app.diff_state.as_ref().unwrap();
+            let covered = |&row: &usize| app.comments[0].covers(ds, row);
+            (0..ds.left_lines.len()).filter(covered).count()
+        };
+        use Message::*;
+
+        // The log can list commits from the same second in any order
+        app.update(OpenGitLog).unwrap();
+        let Overlay::GitLog { entries, selected } = &mut app.overlay else {
+            panic!("expected the log");
+        };
+        *selected = entries
+            .iter()
+            .position(|e| e.message == "Extend a")
+            .unwrap();
+        app.update(ViewCommit).unwrap();
+        assert!(!app.overlay.is_active());
+        assert_eq!(app.file_entries.len(), 1);
+        assert_eq!(right_side_text(&app), ["one", "two"], "not the later edit");
+
+        update_all(&mut app, &[SwitchPanel, StartSelect]);
+        write_comment(&mut app, "Why two?");
+        assert_eq!(app.comments[0].commit.as_ref(), Some(&commit));
+        assert_eq!(commented_rows(&app), 1);
+
+        // Auto-refresh doesn't replace the commit with the current changes
+        app.update(AutoRefresh).unwrap();
+        assert_eq!(right_side_text(&app), ["one", "two"]);
+
+        // Back to the changes, where the same line has no comment
+        update_all(&mut app, &[SwitchPanel, CloseCommit]);
+        assert_eq!(right_side_text(&app), ["one", "two", "three"]);
+        assert_eq!(commented_rows(&app), 0);
+        app.update(CloseCommit).unwrap();
+        assert!(!app.should_quit);
+
+        // The comment leads back to its commit, and so does the log
+        update_all(&mut app, &[OpenCommentList, GoToComment]);
+        assert_eq!(right_side_text(&app), ["one", "two"]);
+        assert_eq!(commented_rows(&app), 1);
+        app.update(OpenGitLog).unwrap();
+        let Overlay::GitLog { entries, selected } = &app.overlay else {
+            panic!("expected the log");
+        };
+        assert_eq!(entries[*selected].message, "Extend a");
+        update_all(&mut app, &[CloseOverlay, CopyReviewPrompt]);
+        let expected = format!("## 1. a.rs:2 in commit {}\n", &commit[..10]);
+        assert!(COPIED.take().contains(&expected));
+    }
+
+    #[test]
+    fn test_blame_in_a_commit_is_about_the_version_before_it() {
+        let tr = TestRepo::with_initial_commit();
+        let first = tr.repo.head().unwrap().target().unwrap().to_string();
+        tr.add_and_commit("hello.txt", "changed\n", "Change it");
+        tr.add_and_commit("hello.txt", "again\n", "Change it again");
+        let mut app = App::new(&tr.path_str()).unwrap();
+        let open = |app: &mut App, message: &str| {
+            let entries = app.repo.get_log(10).unwrap();
+            let commit = entries.into_iter().find(|e| e.message == message);
+            app.show_files_of(Some(commit.unwrap())).unwrap();
+        };
+
+        open(&mut app, "Change it");
+        app.update(Message::ToggleBlame).unwrap();
+        let blame = app.blame_data.as_ref().unwrap();
+        assert!(first.starts_with(&blame[0].hash));
+
+        open(&mut app, "Initial commit");
+        assert!(app.blame_data.is_none());
+        let msg = app.status_message.as_deref().unwrap();
+        assert!(msg.contains("no earlier commit"), "{msg}");
+    }
+
+    #[test]
+    fn test_worktree_deleted_while_viewing_a_commit() {
+        let tr = TestRepo::with_initial_commit();
+        let (_dir, wt_path) = tr.add_worktree("feature-wt");
+        let mut app = App::new(&wt_path.to_string_lossy()).unwrap();
+        update_all(&mut app, &[Message::OpenGitLog, Message::ViewCommit]);
+        assert_eq!(app.file_entries.len(), 1);
+
+        std::fs::remove_dir_all(&wt_path).unwrap();
+        app.update(Message::AutoRefresh).unwrap();
+        assert!(app.commit.is_none() && app.file_entries.is_empty());
+        let msg = app.status_message.as_deref().unwrap();
+        assert!(msg.contains("no longer exists"), "{msg}");
     }
 
     #[test]

@@ -1,11 +1,10 @@
-use super::diff::{compute_diff, DiffLine, DiffLineKind, Hunk};
-use crate::syntax;
-use color_eyre::Result;
-use git2::Repository;
+use color_eyre::{eyre::OptionExt, Result};
+use git2::{BlameOptions, Commit, Oid, Repository};
 use std::path::Path;
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
+    pub oid: Oid,
     pub hash: String,
     pub author: String,
     pub date: String,
@@ -37,116 +36,30 @@ pub fn get_log(repo: &Repository, max_count: usize) -> Result<Vec<LogEntry>> {
 
     let mut entries = Vec::new();
     for oid in revwalk.take(max_count).flatten() {
-        let commit = repo.find_commit(oid)?;
-        let time = commit.time();
-        let secs = time.seconds();
-        let date = format_timestamp(secs);
-
-        entries.push(LogEntry {
-            hash: oid.to_string()[..7].to_string(),
-            author: commit.author().name().unwrap_or("unknown").to_string(),
-            date,
-            message: commit.summary().unwrap_or("").to_string(),
-            refs: ref_map.remove(&oid).unwrap_or_default(),
-        });
+        let refs = ref_map.remove(&oid).unwrap_or_default();
+        entries.push(log_entry(&repo.find_commit(oid)?, refs));
     }
 
     Ok(entries)
 }
 
-/// Result of computing a commit's side-by-side diff.
-pub struct CommitDiffResult {
-    pub left_lines: Vec<DiffLine>,
-    pub right_lines: Vec<DiffLine>,
-    pub hunks: Vec<Hunk>,
-    /// File extension for each display line (for syntax highlighting).
-    pub file_extensions: Vec<Option<String>>,
+fn log_entry(commit: &Commit, refs: Vec<String>) -> LogEntry {
+    LogEntry {
+        oid: commit.id(),
+        hash: commit.id().to_string()[..7].to_string(),
+        author: commit.author().name().unwrap_or("unknown").to_string(),
+        date: format_timestamp(commit.time().seconds()),
+        message: commit.summary().unwrap_or("").to_string(),
+        refs,
+    }
 }
 
-/// Get the diff for a specific commit as side-by-side DiffLine vectors.
-pub fn get_commit_diff_sides(repo: &Repository, hash: &str) -> Result<CommitDiffResult> {
-    let obj = repo
-        .revparse_single(hash)
-        .map_err(|e| color_eyre::eyre::eyre!("Cannot find commit: {e}"))?;
-    let commit = obj
-        .peel_to_commit()
-        .map_err(|e| color_eyre::eyre::eyre!("Not a commit: {e}"))?;
-    let tree = commit.tree()?;
-    let parent_tree = commit.parent(0).ok().and_then(|p| p.tree().ok());
-    let diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
-
-    let mut left_lines = Vec::new();
-    let mut right_lines = Vec::new();
-    let mut all_hunks = Vec::new();
-    let mut file_extensions = Vec::new();
-    let num_deltas = diff.deltas().len();
-
-    for (di, delta) in diff.deltas().enumerate() {
-        let path = delta
-            .new_file()
-            .path()
-            .or_else(|| delta.old_file().path())
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| "<unknown>".to_string());
-
-        let ext = syntax::file_extension(&path).map(String::from);
-
-        // File header line
-        let header = DiffLine::label(format!("── {path} ──"), DiffLineKind::Equal, None);
-        left_lines.push(header.clone());
-        right_lines.push(header);
-        file_extensions.push(None); // no highlighting for header
-
-        // Get old content from parent tree
-        let old_content = parent_tree
-            .as_ref()
-            .and_then(|pt| pt.get_path(Path::new(&path)).ok())
-            .and_then(|entry| repo.find_blob(entry.id()).ok())
-            .map(|blob| String::from_utf8_lossy(blob.content()).to_string())
-            .unwrap_or_default();
-
-        // Get new content from commit tree
-        let new_content = tree
-            .get_path(Path::new(&path))
-            .ok()
-            .and_then(|entry| repo.find_blob(entry.id()).ok())
-            .map(|blob| String::from_utf8_lossy(blob.content()).to_string())
-            .unwrap_or_default();
-
-        let file_offset = left_lines.len();
-        let (file_left, file_right, file_hunks) = compute_diff(&old_content, &new_content);
-
-        // Offset hunks to global line indices
-        for h in file_hunks {
-            all_hunks.push(Hunk {
-                display_start: h.display_start + file_offset,
-                display_end: h.display_end + file_offset,
-            });
-        }
-
-        // File extension for each line in this file
-        for _ in 0..file_left.len() {
-            file_extensions.push(ext.clone());
-        }
-
-        left_lines.extend(file_left);
-        right_lines.extend(file_right);
-
-        // Blank separator between files
-        if di + 1 < num_deltas {
-            let sep = DiffLine::label(String::new(), DiffLineKind::Equal, None);
-            left_lines.push(sep.clone());
-            right_lines.push(sep);
-            file_extensions.push(None);
-        }
-    }
-
-    Ok(CommitDiffResult {
-        left_lines,
-        right_lines,
-        hunks: all_hunks,
-        file_extensions,
-    })
+/// Look up a commit by its full hash.
+pub fn find_commit(repo: &Repository, hash: &str) -> Result<LogEntry> {
+    Ok(log_entry(
+        &repo.find_commit(Oid::from_str(hash)?)?,
+        Vec::new(),
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -155,8 +68,12 @@ pub struct BlameLine {
     pub author: String,
 }
 
-pub fn get_blame(repo: &Repository, path: &str) -> Result<Vec<BlameLine>> {
-    let spec = repo.blame_file(std::path::Path::new(path), None)?;
+/// Who last changed each line of `path`, as it was in the commit `at`.
+pub fn get_blame(repo: &Repository, path: &str, at: Option<Oid>) -> Result<Vec<BlameLine>> {
+    let at = at.ok_or_eyre("there is no earlier commit")?;
+    let mut opts = BlameOptions::new();
+    opts.newest_commit(at);
+    let spec = repo.blame_file(Path::new(path), Some(&mut opts))?;
     let mut lines = Vec::new();
     for i in 0..spec.len() {
         let hunk = spec.get_index(i).unwrap();
@@ -322,20 +239,9 @@ mod tests {
     }
 
     #[test]
-    fn test_get_commit_diff_sides() {
-        let tr = TestRepo::with_initial_commit();
-        tr.add_and_commit("hello.txt", "hello\nworld\n", "Add world");
-        let entries = get_log(&tr.repo, 1).unwrap();
-        let result = get_commit_diff_sides(&tr.repo, &entries[0].hash).unwrap();
-        assert!(!result.left_lines.is_empty());
-        assert!(!result.right_lines.is_empty());
-        assert_eq!(result.left_lines.len(), result.right_lines.len());
-    }
-
-    #[test]
     fn test_get_blame() {
         let tr = TestRepo::with_initial_commit();
-        let lines = get_blame(&tr.repo, "hello.txt").unwrap();
+        let lines = get_blame(&tr.repo, "hello.txt", tr.repo.head().unwrap().target()).unwrap();
         assert_eq!(lines.len(), 1); // "hello\n" is one line
         assert_eq!(lines[0].hash.len(), 7);
         assert_eq!(lines[0].author, "Test User");

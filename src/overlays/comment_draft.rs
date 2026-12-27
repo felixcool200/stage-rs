@@ -147,6 +147,7 @@ mod tests {
     fn draft(text: &str) -> CommentDraft {
         CommentDraft::edit(Comment {
             path: "a.rs".into(),
+            commit: None,
             start: 1,
             end: 1,
             removed: false,

@@ -20,6 +20,9 @@ const MAX_QUOTED_LINES: usize = 40;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Comment {
     pub path: String,
+    /// Full hash of the commit it is about (None = the uncommitted changes)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
     /// First and last line commented on, in the new version of the file, or in
     /// the old version when `removed` is set
     pub start: usize,
@@ -52,6 +55,7 @@ impl Comment {
         let numbers = if removed { old_lines } else { new_lines };
         Some(Self {
             path: ds.file_path.clone(),
+            commit: ds.source.commit().map(|oid| oid.to_string()),
             start: *numbers.first()?,
             end: *numbers.last()?,
             removed,
@@ -66,13 +70,15 @@ impl Comment {
 
     /// Whether this comment is about the given diff row. The text has to match
     /// too, so the marker disappears rather than moves to unrelated code.
-    pub fn covers(&self, path: &str, left: &DiffLine, right: &DiffLine) -> bool {
+    pub fn covers(&self, ds: &DiffState, row: usize) -> bool {
+        let (left, right) = (&ds.left_lines[row], &ds.right_lines[row]);
         let line = if self.removed { left } else { right };
-        self.path == path
+        self.path == ds.file_path
             && line
                 .line_no
                 .is_some_and(|n| (self.start..=self.end).contains(&n))
             && self.excerpt.contains(&diff_format(left, right))
+            && self.commit == ds.source.commit().map(|oid| oid.to_string())
     }
 
     /// The location and how much was selected, such as "a.rs:12-14 (4 lines)".
@@ -90,10 +96,14 @@ impl Comment {
         } else {
             format!("{}-{}", self.start, self.end)
         };
-        if self.removed {
+        let location = if self.removed {
             format!("{} (removed, old line {lines})", self.path)
         } else {
             format!("{}:{lines}", self.path)
+        };
+        match &self.commit {
+            Some(commit) => format!("{location} in commit {commit:.10}"),
+            None => location,
         }
     }
 }
@@ -113,6 +123,12 @@ pub fn build_prompt(comments: &[Comment], worktree: &str, branch: &str) -> Strin
          Line numbers are from when I read the code. If they have moved, look for the quoted \
          lines instead.\n"
     );
+    if comments.iter().any(|c| c.commit.is_some()) {
+        out.push_str(
+            "\nWhere a commit is given, the comment is about the code as it was in that commit. \
+             Later commits may have changed it.\n",
+        );
+    }
     for (i, c) in comments.iter().enumerate() {
         // Unchanged code reads better without the diff column
         let changed = c.excerpt.iter().any(|l| !l.starts_with(' '));
@@ -335,6 +351,7 @@ mod tests {
     fn comment(excerpt: &[&str], text: &str) -> Comment {
         Comment {
             path: "src/a.rs".into(),
+            commit: None,
             start: 3,
             end: 4,
             removed: false,
@@ -381,6 +398,15 @@ mod tests {
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
         let prompt = build_prompt(&[comment(&lines, "x")], "/w", "b");
         assert!(prompt.contains("+39\n... (5 more lines)\n```"), "{prompt}");
+    }
+
+    #[test]
+    fn test_comments_saved_before_commits_could_be_reviewed_still_load() {
+        let old =
+            r#"{"path":"a.rs","start":1,"end":2,"removed":false,"excerpt":["+x"],"text":"hi"}"#;
+        let comment: Comment = serde_json::from_str(old).unwrap();
+        assert_eq!(comment.commit, None);
+        assert_eq!(comment.location(), "a.rs:1-2");
     }
 
     #[test]

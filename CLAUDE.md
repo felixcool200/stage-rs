@@ -39,7 +39,7 @@ When an overlay is active, `event.rs` picks that overlay's `InputContext`; other
 ### Key modules
 
 - **`app.rs`** — Central state (`App` struct), `Message` enum, `Overlay` enum for modal popups, and `DiffState` for diff navigation. This is the largest file and the heart of the app.
-- **`git/`** — All git2 interactions behind a `GitRepo` wrapper, all read-only. `diff.rs` computes side-by-side diffs using the `similar` crate. `log.rs` has commit log, blame, and commit diff. `status.rs` builds the file list. `test_helpers.rs` (cfg(test) only) provides the `TestRepo` fixture used across the suite.
+- **`git/`** — All git2 interactions behind a `GitRepo` wrapper, all read-only. `diff.rs` computes side-by-side diffs using the `similar` crate. `log.rs` has the commit log and blame. `DiffSource` says which change of a file is shown: working tree, staged, or a commit. `status.rs` builds the file list. `test_helpers.rs` (cfg(test) only) provides the `TestRepo` fixture used across the suite.
 - **`review.rs`** — `Comment` (line range, quoted code, text), `build_prompt`, and `Store`, which keeps unsent comments as JSON per worktree and sent prompts as Markdown files with metadata on top. `App::new` uses a dummy store in tests; set `app.store` to a temp dir when a test saves anything.
 - **`text_input.rs`** — Multi-line text editing for the comment box.
 - **`overlays/`** — Overlays that own their renderer, and their state where they have any: `comment_draft.rs`, `comment_list.rs`, `file_picker.rs`, `prompt_history.rs`. Other overlays still live inline in `app.rs` / `ui/popup.rs`.
@@ -73,7 +73,8 @@ Prompts are copied by piping them to system clipboard tools (`wl-copy`, `xclip`,
 
 ## Special patterns to know
 
-- `Overlay` variants: GitLog, CommitDetail, CommentList, PromptHistory, FilePicker. Each has an `InputContext` in `keymap.rs` and a renderer in `ui/popup.rs` or `overlays/`.
+- `Overlay` variants: GitLog, CommentList, PromptHistory, FilePicker. Each has an `InputContext` in `keymap.rs` and a renderer in `ui/popup.rs` or `overlays/`.
 - `DiffLine.content` has tabs expanded for display. Use `source()` for text that leaves the app, and `line_no` for file line numbers; display rows are not file lines.
 - `App.pending_editor` is set by `Message::OpenEditor`; the main loop then hands the terminal to `$EDITOR` and takes it back when it exits.
+- `App.commit` is the commit being reviewed. Its files then fill `file_entries`, so the file list, diff, and comments work the same as for uncommitted changes. `Comment.commit` ties a comment to it.
 - `App.opened_file` is a file from the file picker without changes. While it is set, it is shown instead of the selected entry; moving in the file list clears it.

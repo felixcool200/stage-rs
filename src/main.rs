@@ -10,7 +10,7 @@ mod text_input;
 mod theme;
 mod ui;
 
-use app::{App, Overlay};
+use app::App;
 use color_eyre::Result;
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, KeyModifiers};
 use crossterm::execute;
@@ -84,14 +84,6 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
         if let Some(ds) = &mut app.diff_state {
             // body height = term_height - header(1) - footer(1), each diff panel has 2 border rows
             ds.viewport_height = term_height.saturating_sub(4);
-        }
-        if let Overlay::CommitDetail {
-            ref mut viewport_height,
-            ..
-        } = app.overlay
-        {
-            // popup is 80% of terminal height, minus 2 border rows
-            *viewport_height = (term_height * 80 / 100).saturating_sub(2);
         }
         if let Some((file, line)) = app.pending_editor.take() {
             app.status_message = open_editor(terminal, app.repo.workdir(), &file, line)?;

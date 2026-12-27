@@ -1,5 +1,5 @@
 use color_eyre::{eyre::eyre, Result};
-use git2::Repository;
+use git2::{Oid, Repository, Tree};
 use similar::{ChangeTag, TextDiff};
 use std::path::Path;
 
@@ -8,18 +8,18 @@ pub struct DiffLine {
     pub content: String,
     pub kind: DiffLineKind,
     pub hunk_index: Option<usize>,
-    /// 1-based line number in this side's file (None for spacers and headers)
+    /// 1-based line number in this side's file (None for spacers)
     pub line_no: Option<usize>,
     /// The original text, kept when `content` had its tabs expanded for display
     raw: Option<String>,
 }
 
 impl DiffLine {
-    /// A line that isn't part of either file, such as a header or a spacer.
-    pub fn label(content: String, kind: DiffLineKind, hunk_index: Option<usize>) -> Self {
+    /// An empty row, next to a line that only the other side has.
+    fn spacer(hunk_index: Option<usize>) -> Self {
         Self {
-            content,
-            kind,
+            content: String::new(),
+            kind: DiffLineKind::Spacer,
             hunk_index,
             line_no: None,
             raw: None,
@@ -61,35 +61,80 @@ pub struct Hunk {
     pub display_end: usize, // exclusive
 }
 
-/// Get diff content for a file.
-/// For unstaged/untracked files: index (or HEAD) vs working tree.
-/// For staged files: HEAD vs index.
-pub fn get_diff_content(repo: &Repository, path: &str, staged: bool) -> Result<(String, String)> {
-    if staged {
-        let head_content = get_head_content(repo, path).unwrap_or_default();
-        let index_content = get_index_content(repo, path).unwrap_or_default();
-        Ok((head_content, index_content))
-    } else {
-        let workdir = repo.workdir().ok_or_else(|| eyre!("bare repo"))?;
-        let full_path = workdir.join(path);
+/// Which change of a file a diff shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffSource {
+    /// Index (or HEAD) vs working tree
+    WorkingTree,
+    /// HEAD vs index
+    Staged,
+    /// The commit's first parent vs the commit
+    Commit(Oid),
+}
 
-        let workdir_content = if full_path.is_symlink() {
-            // Git stores a symlink as its target path
-            std::fs::read_link(&full_path)?
-                .to_string_lossy()
-                .into_owned()
-        } else if full_path.exists() {
-            std::fs::read_to_string(&full_path)?
-        } else {
-            String::new()
-        };
-
-        let index_content = get_index_content(repo, path)
-            .or_else(|_| get_head_content(repo, path))
-            .unwrap_or_default();
-
-        Ok((index_content, workdir_content))
+impl DiffSource {
+    pub fn commit(self) -> Option<Oid> {
+        match self {
+            DiffSource::Commit(oid) => Some(oid),
+            _ => None,
+        }
     }
+}
+
+/// The old and new content of a file.
+pub fn get_diff_content(
+    repo: &Repository,
+    path: &str,
+    source: DiffSource,
+) -> Result<(String, String)> {
+    match source {
+        DiffSource::Staged => {
+            let head_content = get_head_content(repo, path).unwrap_or_default();
+            let index_content = get_index_content(repo, path).unwrap_or_default();
+            Ok((head_content, index_content))
+        }
+        DiffSource::Commit(oid) => {
+            let commit = repo.find_commit(oid)?;
+            // A missing file was added or deleted
+            let content = |tree: &Tree| get_tree_content(repo, tree, path).unwrap_or_default();
+            let old = match commit.parent(0) {
+                Ok(parent) => content(&parent.tree()?),
+                Err(_) => String::new(),
+            };
+            Ok((old, content(&commit.tree()?)))
+        }
+        DiffSource::WorkingTree => {
+            let workdir = repo.workdir().ok_or_else(|| eyre!("bare repo"))?;
+            let full_path = workdir.join(path);
+
+            let workdir_content = if full_path.is_symlink() {
+                // Git stores a symlink as its target path
+                std::fs::read_link(&full_path)?
+                    .to_string_lossy()
+                    .into_owned()
+            } else if full_path.exists() {
+                std::fs::read_to_string(&full_path)?
+            } else {
+                String::new()
+            };
+
+            let index_content = get_index_content(repo, path)
+                .or_else(|_| get_head_content(repo, path))
+                .unwrap_or_default();
+
+            Ok((index_content, workdir_content))
+        }
+    }
+}
+
+/// Size in bytes of a file in a commit, or 0 if it isn't there.
+pub fn commit_file_size(repo: &Repository, commit: Oid, path: &str) -> u64 {
+    let size = || {
+        let tree = repo.find_commit(commit)?.tree()?;
+        let entry = tree.get_path(Path::new(path))?;
+        Ok::<_, git2::Error>(repo.odb()?.read_header(entry.id())?.0 as u64)
+    };
+    size().unwrap_or(0)
 }
 
 fn get_index_content(repo: &Repository, path: &str) -> Result<String> {
@@ -102,11 +147,13 @@ fn get_index_content(repo: &Repository, path: &str) -> Result<String> {
 }
 
 fn get_head_content(repo: &Repository, path: &str) -> Result<String> {
-    let head = repo.head()?;
-    let tree = head.peel_to_tree()?;
+    get_tree_content(repo, &repo.head()?.peel_to_tree()?, path)
+}
+
+fn get_tree_content(repo: &Repository, tree: &Tree, path: &str) -> Result<String> {
     let entry = tree
         .get_path(Path::new(path))
-        .map_err(|e| eyre!("not in HEAD: {e}"))?;
+        .map_err(|e| eyre!("not in tree: {e}"))?;
     let blob = repo
         .find_blob(entry.id())
         .map_err(|e| eyre!("not a blob: {e}"))?;
@@ -158,7 +205,7 @@ pub fn compute_diff(old: &str, new: &str) -> (Vec<DiffLine>, Vec<DiffLine>, Vec<
                     hunk,
                     change.old_index(),
                 ));
-                right_lines.push(DiffLine::label(String::new(), DiffLineKind::Spacer, hunk));
+                right_lines.push(DiffLine::spacer(hunk));
             }
             ChangeTag::Insert => {
                 if current_hunk_start.is_none() {
@@ -166,7 +213,7 @@ pub fn compute_diff(old: &str, new: &str) -> (Vec<DiffLine>, Vec<DiffLine>, Vec<
                 }
 
                 let hunk = Some(hunk_index);
-                left_lines.push(DiffLine::label(String::new(), DiffLineKind::Spacer, hunk));
+                left_lines.push(DiffLine::spacer(hunk));
                 right_lines.push(DiffLine::numbered(
                     text,
                     DiffLineKind::Added,

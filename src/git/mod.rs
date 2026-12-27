@@ -5,13 +5,13 @@ mod status;
 pub(crate) mod test_helpers;
 
 use color_eyre::Result;
-use git2::Repository;
+use git2::{Oid, Repository};
 use std::path::Path;
 
-pub use diff::{compute_diff, DiffLine, DiffLineKind, Hunk};
+pub use diff::{compute_diff, DiffLine, DiffLineKind, DiffSource, Hunk};
 pub(crate) use log::format_timestamp;
-pub use log::{BlameLine, CommitDiffResult, LogEntry};
-pub use status::{ChangeKind, FileEntry, FileStatus};
+pub use log::{BlameLine, LogEntry};
+pub use status::{FileEntry, FileStatus};
 
 /// Short name of the branch HEAD points at, or "(detached 1234567)".
 fn head_name(repo: &Repository) -> String {
@@ -44,7 +44,7 @@ impl GitRepo {
     }
 
     /// The commit HEAD points at, or None before the first commit.
-    pub fn head_oid(&self) -> Option<git2::Oid> {
+    pub fn head_oid(&self) -> Option<Oid> {
         self.repo.head().ok()?.target()
     }
 
@@ -56,20 +56,32 @@ impl GitRepo {
         status::tracked_files(&self.repo)
     }
 
-    pub fn get_diff_content(&self, path: &str, staged: bool) -> Result<(String, String)> {
-        diff::get_diff_content(&self.repo, path, staged)
+    pub fn get_diff_content(&self, path: &str, source: DiffSource) -> Result<(String, String)> {
+        diff::get_diff_content(&self.repo, path, source)
     }
 
     pub fn get_log(&self, max_count: usize) -> Result<Vec<LogEntry>> {
         log::get_log(&self.repo, max_count)
     }
 
-    pub fn get_commit_diff_sides(&self, hash: &str) -> Result<CommitDiffResult> {
-        log::get_commit_diff_sides(&self.repo, hash)
+    pub fn find_commit(&self, hash: &str) -> Result<LogEntry> {
+        log::find_commit(&self.repo, hash)
     }
 
-    pub fn get_blame(&self, path: &str) -> Result<Vec<BlameLine>> {
-        log::get_blame(&self.repo, path)
+    pub fn get_commit_files(&self, commit: Oid) -> Result<Vec<FileEntry>> {
+        status::get_commit_files(&self.repo, commit)
+    }
+
+    pub fn commit_file_size(&self, commit: Oid, path: &str) -> u64 {
+        diff::commit_file_size(&self.repo, commit, path)
+    }
+
+    pub fn first_parent(&self, commit: Oid) -> Option<Oid> {
+        self.repo.find_commit(commit).ok()?.parent_id(0).ok()
+    }
+
+    pub fn get_blame(&self, path: &str, at: Option<Oid>) -> Result<Vec<BlameLine>> {
+        log::get_blame(&self.repo, path, at)
     }
 
     pub fn workdir(&self) -> &Path {

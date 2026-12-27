@@ -15,7 +15,6 @@ pub enum InputContext {
     Select,
     // Overlay contexts
     GitLog,
-    CommitDetail,
     CommentList,
     PromptHistory,
 }
@@ -39,13 +38,6 @@ impl KeyBind {
             modifiers: KeyModifiers::SHIFT,
         }
     }
-    pub const fn ctrl_code(code: KeyCode) -> Self {
-        Self {
-            code,
-            modifiers: KeyModifiers::CONTROL,
-        }
-    }
-
     fn matches(&self, key: &KeyEvent) -> bool {
         key.code == self.code && key.modifiers == self.modifiers
     }
@@ -143,6 +135,12 @@ static FILE_LIST: &[Binding] = &[
         label: "commands",
         message: OpenWhichKey,
         show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Esc), KeyBind::plain(Char('q'))],
+        label: "back",
+        message: CloseCommit,
+        show_in_hint: false,
     },
 ];
 
@@ -247,52 +245,7 @@ static GIT_LOG: &[Binding] = &[
     Binding {
         keys: &[KeyBind::plain(Enter)],
         label: "view",
-        message: ViewCommitDetail,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Esc), KeyBind::plain(Char('q'))],
-        label: "close",
-        message: CloseOverlay,
-        show_in_hint: true,
-    },
-];
-
-static COMMIT_DETAIL: &[Binding] = &[
-    Binding {
-        keys: &[KeyBind::ctrl_code(Down)],
-        label: "commit",
-        message: NextCommitDetail,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::ctrl_code(Up)],
-        label: "commit",
-        message: PrevCommitDetail,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::shift(Down)],
-        label: "scroll",
-        message: MoveDown,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::shift(Up)],
-        label: "scroll",
-        message: MoveUp,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Down)],
-        label: "hunk",
-        message: NextHunkCommitDetail,
-        show_in_hint: true,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Up)],
-        label: "hunk",
-        message: PrevHunkCommitDetail,
+        message: ViewCommit,
         show_in_hint: true,
     },
     Binding {
@@ -455,7 +408,6 @@ fn bindings_for(ctx: InputContext) -> &'static [Binding] {
         InputContext::FileList => FILE_LIST,
         InputContext::DiffView => DIFF_VIEW,
         InputContext::GitLog => GIT_LOG,
-        InputContext::CommitDetail => COMMIT_DETAIL,
         InputContext::Select => SELECT,
         InputContext::CommentList => COMMENT_LIST,
         InputContext::PromptHistory => PROMPT_HISTORY,
@@ -537,7 +489,6 @@ mod tests {
         InputContext::FileList,
         InputContext::DiffView,
         InputContext::GitLog,
-        InputContext::CommitDetail,
         InputContext::Select,
         InputContext::CommentList,
         InputContext::PromptHistory,
@@ -559,7 +510,10 @@ mod tests {
     #[test]
     fn test_q_and_esc_only_go_back() {
         for code in [KeyCode::Char('q'), KeyCode::Esc] {
-            assert!(resolve(InputContext::FileList, key(code)).is_none());
+            assert!(matches!(
+                resolve(InputContext::FileList, key(code)),
+                Some(Message::CloseCommit)
+            ));
             assert!(matches!(
                 resolve(InputContext::DiffView, key(code)),
                 Some(Message::SwitchPanel)
@@ -710,7 +664,7 @@ mod tests {
     fn test_git_log_bindings() {
         assert!(matches!(
             resolve(InputContext::GitLog, key(KeyCode::Enter)),
-            Some(Message::ViewCommitDetail)
+            Some(Message::ViewCommit)
         ));
     }
 
@@ -718,7 +672,6 @@ mod tests {
     fn test_browsers_close_on_esc_and_q() {
         for ctx in [
             InputContext::GitLog,
-            InputContext::CommitDetail,
             InputContext::CommentList,
             InputContext::PromptHistory,
         ] {
@@ -729,18 +682,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn test_commit_detail_bindings() {
-        let ctrl_down = key_mod(KeyCode::Down, KeyModifiers::CONTROL);
-        assert!(matches!(
-            resolve(InputContext::CommitDetail, ctrl_down),
-            Some(Message::NextCommitDetail)
-        ));
-        assert!(matches!(
-            resolve(InputContext::CommitDetail, key(KeyCode::Down)),
-            Some(Message::NextHunkCommitDetail)
-        ));
     }
 }

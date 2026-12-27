@@ -12,7 +12,7 @@ stage-rs is made for watching an AI agent work: the agent stages, commits, and r
 - **Prompt history** — every prompt is saved, so you can mark what worked and look back at it
 - **Side-by-side diff view** with syntax highlighting, for staged, unstaged, and untracked files
 - **Auto-refresh** every 2 seconds — the selection follows the file you're looking at as it moves between sections
-- **Git log** with full side-by-side commit diffs
+- **Review commits** — open one from the git log to read and comment on it like any other change
 - **Go to definition** — open `$EDITOR` at the line you are on, look things up there, and quit to come back to the review
 - **Git blame** annotations inline with diffs
 - **Find any file** with `/`, changed or not, with the same fuzzy search as Helix
@@ -69,7 +69,7 @@ Unsent comments survive a restart. Sent prompts are Markdown files in `~/.local/
 | Key | Action |
 |-----|--------|
 | `Space` `B` | Blame, in a diff |
-| `Space` `l` | Git log |
+| `Space` `l` | Git log: `Enter` shows the files of a commit, `q` in the file list goes back to your changes |
 | `Space` `r` | Refresh |
 | `Space` `T` | Next theme |
 

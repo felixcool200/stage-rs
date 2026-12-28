@@ -39,7 +39,7 @@ Never run `stage-rs` without a subcommand in your own shell. It is a full-screen
 stage-rs wait
 ```
 
-It prints the review and exits when the user sends it. That can take minutes or hours, so run it in the background if you can be told when it exits. Otherwise use the longest timeout you have. If it is stopped before the review arrives, run it again.
+It prints the review and exits when the user sends it. That can take minutes or hours, so run it in the background if you can be told when it exits. Otherwise use the longest timeout you have. If it is stopped before the review arrives, run it again. It prints a review sent in the meantime right away.
 
 Tell the user in one line that you are waiting for their review.
 

@@ -39,6 +39,14 @@ impl TestRepo {
         std::fs::write(full, content).unwrap();
     }
 
+    /// Stage every change in the worktree, as `git add -A` does.
+    pub fn stage_all(&self) {
+        let mut index = self.repo.index().unwrap();
+        let all = git2::IndexAddOption::DEFAULT;
+        index.add_all(["*"], all, None).unwrap();
+        index.write().unwrap();
+    }
+
     /// Write, stage, and commit a file in one step.
     pub fn add_and_commit(&self, path: &str, content: &str, message: &str) {
         self.write_file(path, content);

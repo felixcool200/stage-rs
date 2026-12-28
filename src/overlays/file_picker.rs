@@ -68,8 +68,15 @@ impl FilePickerState {
     }
 
     pub fn handle_event(&mut self, event: &Event) -> PickerAction {
-        let Event::Key(key) = event else {
-            return PickerAction::Continue;
+        let key = match event {
+            Event::Key(key) => key,
+            Event::Paste(text) => {
+                // Not the line break after a copied path
+                self.query.extend(text.chars().filter(|c| !c.is_control()));
+                self.search();
+                return PickerAction::Continue;
+            }
+            _ => return PickerAction::Continue,
         };
         if key.kind != KeyEventKind::Press {
             return PickerAction::Continue;
@@ -209,5 +216,13 @@ mod tests {
         press(KeyCode::Char('z'));
         assert_eq!(press(KeyCode::Enter), PickerAction::Continue, "no match");
         assert_eq!(press(KeyCode::Esc), PickerAction::Cancel);
+
+        let mut picker = FilePickerState::new(vec![], files.to_vec());
+        picker.handle_event(&Event::Paste("src/ui.rs\n".into()));
+        let enter = Event::Key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(
+            picker.handle_event(&enter),
+            PickerAction::Open("src/ui.rs".into())
+        );
     }
 }

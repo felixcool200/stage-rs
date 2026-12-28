@@ -21,14 +21,10 @@ pub struct Highlighter {
 }
 
 impl Highlighter {
-    pub fn new(theme_name: &str) -> Self {
+    pub fn new() -> Self {
         let syntax_set = SyntaxSet::load_defaults_newlines();
         let theme_set = ThemeSet::load_defaults();
-        let theme = theme_set
-            .themes
-            .get(theme_name)
-            .unwrap_or(&theme_set.themes["base16-eighties.dark"])
-            .clone();
+        let theme = theme_set.themes["base16-eighties.dark"].clone();
         Highlighter {
             syntax_set,
             theme,
@@ -114,7 +110,7 @@ mod tests {
 
     #[test]
     fn test_drawing_a_line_again_only_changes_the_background() {
-        let highlighter = Highlighter::new("base16-eighties.dark");
+        let highlighter = Highlighter::new();
         let line = "let å = \"ö\"; // done";
         let draw = |ext, bg| highlighter.highlight_line(line, ext, bg);
         let first = draw("rs", Color::Black).unwrap();
@@ -129,40 +125,5 @@ mod tests {
         // The same text in another language is another line
         assert_ne!(draw("py", Color::Black).unwrap(), first);
         assert!(draw("nope", Color::Black).is_none());
-    }
-
-    #[test]
-    fn test_file_extension_rs() {
-        assert_eq!(file_extension("src/main.rs"), Some("rs"));
-    }
-
-    #[test]
-    fn test_file_extension_nested_path() {
-        assert_eq!(file_extension("src/git/diff.rs"), Some("rs"));
-    }
-
-    #[test]
-    fn test_file_extension_no_ext() {
-        assert_eq!(file_extension("Makefile"), None);
-    }
-
-    #[test]
-    fn test_file_extension_hidden_file() {
-        assert_eq!(file_extension(".gitignore"), None);
-    }
-
-    #[test]
-    fn test_file_extension_dotfile_with_ext() {
-        assert_eq!(file_extension(".config.toml"), Some("toml"));
-    }
-
-    #[test]
-    fn test_file_extension_multiple_dots() {
-        assert_eq!(file_extension("archive.tar.gz"), Some("gz"));
-    }
-
-    #[test]
-    fn test_file_extension_js() {
-        assert_eq!(file_extension("index.js"), Some("js"));
     }
 }

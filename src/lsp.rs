@@ -18,6 +18,8 @@ struct Server {
     args: &'static [&'static str],
     /// File extensions, with the name LSP has for the language
     languages: &'static [(&'static str, &'static str)],
+    /// Words that are never worth a letter
+    keywords: &'static str,
 }
 
 const SERVERS: &[Server] = &[
@@ -25,11 +27,17 @@ const SERVERS: &[Server] = &[
         command: "rust-analyzer",
         args: &[],
         languages: &[("rs", "rust")],
+        keywords: "as async await bool break char const continue crate else enum extern false fn \
+                   for if impl in let loop match mod move mut pub ref return self Self static \
+                   struct super trait true type unsafe use where while",
     },
     Server {
         command: "pyright-langserver",
         args: &["--stdio"],
         languages: &[("py", "python"), ("pyi", "python")],
+        keywords: "and as async await bool break class continue def del elif else except False \
+                   finally float for from global if import in int is lambda None nonlocal not or \
+                   pass raise return self True try while with yield",
     },
     Server {
         command: "clangd",
@@ -43,6 +51,9 @@ const SERVERS: &[Server] = &[
             ("hh", "cpp"),
             ("hpp", "cpp"),
         ],
+        keywords: "auto bool break case char class const continue default do double else enum \
+                   extern false float for if inline int long return short signed sizeof static \
+                   struct switch true try typedef union unsigned void volatile while",
     },
 ];
 
@@ -76,13 +87,6 @@ pub fn server_name(file: &Path) -> Option<&'static str> {
 // shortcut: 26 names a line, use two letters if lines ever have more
 pub const LABELS: &str = "asdfghjklqwertyuiopzxcvbnm";
 
-/// Words that are never worth a letter, in any of the languages.
-const KEYWORDS: &str = " and as async auto await bool break case char class const continue crate \
-def default del do double elif else enum except extern false False finally float fn for from \
-global if impl import in inline int is lambda let long loop match mod move mut None nonlocal not \
-or pass pub raise ref return self Self short signed sizeof static struct super switch trait true \
-True try type typedef union unsafe unsigned use void volatile where while with yield ";
-
 #[derive(Debug, PartialEq, Eq)]
 pub struct Name {
     pub word: String,
@@ -90,14 +94,16 @@ pub struct Name {
     pub start: usize,
 }
 
-/// The names on a line that could have a definition.
-pub fn names(line: &str) -> Vec<Name> {
+/// The names on a line of `file` that could have a definition.
+pub fn names(file: &Path, line: &str) -> Vec<Name> {
+    let keywords = server_for(file).map_or("", |(server, _)| server.keywords);
+    let is_keyword = |word| keywords.split(' ').any(|keyword| keyword == word);
     let other = |c: char| !c.is_alphanumeric() && c != '_';
     let mut names = Vec::new();
     let mut start = 0;
     for part in line.split_inclusive(other) {
         let word = part.trim_end_matches(other);
-        if word.starts_with(|c: char| !c.is_numeric()) && !KEYWORDS.contains(&format!(" {word} ")) {
+        if word.starts_with(|c: char| !c.is_numeric()) && !is_keyword(word) {
             names.push(Name {
                 word: word.to_string(),
                 start,
@@ -212,9 +218,12 @@ fn serve(
         Ok(client) => client,
         Err(e) => return send(first.0, Err(e.to_string())),
     };
+    let mut started = client.initialize(root);
     let mut next = Some(first);
     while let Some((id, question)) = next {
-        if let Err(e) = client.answer(&question, &|answer| send(id, answer)) {
+        let answered = std::mem::replace(&mut started, Ok(()))
+            .and_then(|()| client.answer(&question, &|answer| send(id, answer)));
+        if let Err(e) = answered {
             // It can't answer a question that arrived meanwhile either
             client.has_newer_question();
             let id = client.newer.take().map_or(id, |(id, _)| id);
@@ -285,7 +294,7 @@ impl Client {
                 }
             }
         });
-        let mut client = Self {
+        Ok(Self {
             name,
             process,
             stdin,
@@ -297,9 +306,12 @@ impl Client {
             ready: None,
             seen,
             read: HashSet::new(),
-        };
+        })
+    }
+
+    fn initialize(&mut self, root: &Path) -> Result<()> {
         let root = to_uri(root);
-        let request = client.request(
+        let request = self.request(
             "initialize",
             json!({
                 "processId": std::process::id(),
@@ -315,11 +327,10 @@ impl Client {
                 "initializationOptions": { "checkOnSave": false },
             }),
         )?;
-        if client.reply(request, ANSWER_TIMEOUT)?.is_none() {
-            bail!("{name} does not answer");
+        if self.reply(request, ANSWER_TIMEOUT)?.is_none() {
+            bail!("{} does not answer", self.name);
         }
-        client.notify("initialized", json!({}))?;
-        Ok(client)
+        self.notify("initialized", json!({}))
     }
 
     /// Answer a question. An error here means that the server is gone.
@@ -716,11 +727,26 @@ mod tests {
     #[test]
     fn test_names_skips_keywords_and_numbers() {
         let line = "\tlet größe = self.count(2, x_1);";
-        let names = names(line);
+        let names = names(Path::new("a.rs"), line);
         let words: Vec<_> = names.iter().map(|n| n.word.as_str()).collect();
         assert_eq!(words, ["größe", "count", "x_1"]);
         for name in &names {
             assert!(line[name.start..].starts_with(&name.word));
+        }
+
+        // Each language has its own keywords
+        for (file, line, expected) in [
+            (
+                "a.rs",
+                "fn default() { from(x) }",
+                &["default", "from", "x"][..],
+            ),
+            ("a.py", "from re import match", &["re", "match"]),
+            ("a.c", "default: from(match);", &["from", "match"]),
+        ] {
+            let names = super::names(Path::new(file), line);
+            let words: Vec<_> = names.iter().map(|n| n.word.as_str()).collect();
+            assert_eq!(words, expected);
         }
     }
 
@@ -764,6 +790,7 @@ mod tests {
         command: "sh",
         args: &["-c", ANSWER],
         languages: &[],
+        keywords: "",
     };
 
     fn location(file: &Path, line: usize, scope: &str) -> Location {
@@ -890,6 +917,7 @@ mod tests {
                 command,
                 args: &[],
                 languages: &[],
+                keywords: "",
             };
             let first = (1, question(Lookup::Definition, root.path()));
             let (sender, answers) = channel();
@@ -899,5 +927,19 @@ mod tests {
         assert_eq!(error("no-such-server"), "no-such-server is not installed");
         let message = error("true");
         assert!(message.starts_with("true stopped"), "{message}");
+
+        // The user asked something else before it had started
+        let server = Server {
+            command: "true",
+            args: &[],
+            languages: &[],
+            keywords: "",
+        };
+        let ask = || question(Lookup::Definition, root.path());
+        let (questions, waiting) = channel();
+        questions.send((2, ask())).unwrap();
+        let (sender, answers) = channel();
+        serve(&server, root.path(), (1, ask()), waiting, &sender);
+        assert_eq!(answers.recv().unwrap().0, 2);
     }
 }

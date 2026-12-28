@@ -24,10 +24,8 @@ fn main() -> Result<()> {
 
     let mut path = ".".to_string();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
             "--help" | "-h" => {
                 println!("stage-rs - read-only git viewer with side-by-side diffs");
                 println!();
@@ -58,20 +56,17 @@ fn main() -> Result<()> {
                 }
                 return Ok(());
             }
-            other => {
-                path = other.to_string();
-            }
+            other => path = other.to_string(),
         }
-        i += 1;
     }
 
     // Validate path before initializing the terminal
-    let canon = std::path::Path::new(&path);
-    if !canon.exists() {
+    let folder = Path::new(&path);
+    if !folder.exists() {
         eprintln!("error: path does not exist: {path}");
         std::process::exit(1);
     }
-    if !canon.is_dir() {
+    if !folder.is_dir() {
         eprintln!("error: not a directory: {path}");
         std::process::exit(1);
     }
@@ -106,6 +101,7 @@ fn print_review(wait: bool) -> Result<()> {
         .last_prompt(repo.workdir())?
         .ok_or_eyre("no review of this worktree has been sent")?;
     print!("{}", last.prompt);
+    store.mark_read(repo.workdir());
     Ok(())
 }
 

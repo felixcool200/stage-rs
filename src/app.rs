@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 /// Files larger than this (1 MB) require explicit confirmation to diff.
 const LARGE_FILE_THRESHOLD: u64 = 1_048_576;
 
+const LINE_IS_GONE: &str = "This line is not in the file any more, so it can't be looked up";
+
 const NO_COMMENTS: &str = "No review comments (Enter on a line writes one)";
 
 /// Lines kept visible above and below the cursor.
@@ -44,8 +46,8 @@ pub struct App {
     pub overlay: Overlay,
     /// Blame annotations for the current file (None = blame not loaded)
     pub blame_data: Option<Vec<BlameLine>>,
-    /// File and commit that `blame_data` was loaded for
-    pub blame_source: Option<(String, Option<git2::Oid>)>,
+    /// File, commit, and staged version that `blame_data` was loaded for
+    pub blame_source: Option<(String, Option<git2::Oid>, Option<git2::Oid>)>,
     pub show_blame: bool,
     /// Which-key popup entries (None = popup closed)
     pub which_key: Option<Vec<WhichKeyEntry>>,
@@ -57,6 +59,8 @@ pub struct App {
     pub term_height: usize,
     /// Large file that was skipped during auto-load (path, size_bytes, source)
     pub large_file_skipped: Option<(String, u64, DiffSource)>,
+    /// Line to go to once a skipped file is loaded (path, line)
+    large_file_line: Option<(String, usize)>,
     /// Large file the user chose to load anyway (path, source)
     pub large_file_approved: Option<(String, DiffSource)>,
     /// Where review comments and sent prompts are kept (outside the repository)
@@ -92,6 +96,8 @@ struct Place {
 #[derive(Clone)]
 pub struct DiffState {
     pub file_path: String,
+    /// Where the file was, if it was renamed
+    pub old_path: Option<String>,
     pub left_lines: Vec<DiffLine>,
     pub right_lines: Vec<DiffLine>,
     pub hunks: Vec<Hunk>,
@@ -316,7 +322,7 @@ impl App {
         let branch_name = repo.branch_name();
         let file_entries = repo.get_file_statuses()?;
         let theme = Theme::from_env();
-        let highlighter = Highlighter::new(&theme.syntax_theme);
+        let highlighter = Highlighter::new();
 
         let lsp = Lsp::new(repo.workdir());
         let mut app = Self {
@@ -341,6 +347,7 @@ impl App {
             theme,
             term_height: 24,
             large_file_skipped: None,
+            large_file_line: None,
             large_file_approved: None,
             store: Store::open_default(),
             agent_waiting: false,
@@ -418,8 +425,8 @@ impl App {
             }
 
             // ── Navigation ───────────────────────────────────────────────
-            Message::MoveUp => self.handle_move_up()?,
-            Message::MoveDown => self.handle_move_down()?,
+            Message::MoveUp => self.handle_move(false)?,
+            Message::MoveDown => self.handle_move(true)?,
             Message::PageUp => self.handle_page(false),
             Message::PageDown => self.handle_page(true),
             Message::ScrollLeft => self.handle_scroll_left(),
@@ -477,7 +484,6 @@ impl App {
     fn handle_cycle_theme(&mut self) {
         let next = Theme::next_theme_name(self.theme.name);
         self.theme = Theme::from_name(next);
-        self.highlighter = Highlighter::new(&self.theme.syntax_theme);
         self.status_message = Some(format!("Theme: {next}"));
     }
 
@@ -492,7 +498,7 @@ impl App {
     /// The repository can change or vanish under the viewer at any time, so a
     /// failed refresh is shown in the status bar. Returning it would exit the app.
     fn handle_refresh(&mut self) -> Result<()> {
-        self.agent_waiting = self.store.is_agent_waiting(self.repo.workdir());
+        self.load_comments();
         if let Err(e) = self.refresh() {
             self.refresh_failed = true;
             if self.repo.workdir().exists() {
@@ -504,6 +510,8 @@ impl App {
             self.commit = None;
             self.file_entries.clear();
             self.selected_index = 0;
+            self.opened_file = None;
+            self.trail.clear();
             self.active_panel = Panel::FileList;
             return self.load_selected_diff();
         }
@@ -608,12 +616,18 @@ impl App {
             Panel::FileList => Panel::DiffView,
             Panel::DiffView => Panel::FileList,
         };
+        // It would keep the file list from refreshing
+        self.drop_selection();
     }
 
     fn handle_load_large_file(&mut self) -> Result<()> {
         if let Some((path, _, source)) = self.large_file_skipped.take() {
-            self.large_file_approved = Some((path, source));
+            self.large_file_approved = Some((path.clone(), source));
             self.load_selected_diff()?;
+            if let Some((_, line)) = self.large_file_line.take().filter(|(p, _)| *p == path) {
+                self.go_to_line(line, None);
+                self.active_panel = Panel::DiffView;
+            }
         }
         Ok(())
     }
@@ -645,12 +659,23 @@ impl App {
             DiffSource::Commit(commit) => self.repo.first_parent(commit),
             _ => self.repo.head_oid(),
         };
-        let blame_source = Some((path.to_string(), at));
+        let renamed = self.file_entries.iter().filter(|e| e.path == path);
+        let old_path = renamed.filter_map(|e| e.old_path.clone()).next();
+        let old_path = old_path.unwrap_or_else(|| path.to_string());
+        // Later changes are compared with the staged version
+        let staged = match source {
+            DiffSource::WorkingTree => {
+                let staged = self.repo.index_blob(path);
+                staged.or_else(|| self.repo.index_blob(&old_path))
+            }
+            _ => None,
+        };
+        let blame_source = Some((old_path.clone(), at, staged));
         if self.blame_source == blame_source {
             return;
         }
         self.blame_source = blame_source;
-        self.blame_data = match self.repo.get_blame(path, at) {
+        self.blame_data = match self.repo.get_blame(&old_path, at, staged) {
             Ok(data) => Some(data),
             Err(e) => {
                 self.status_message = Some(format!("Blame failed: {e}"));
@@ -696,7 +721,7 @@ impl App {
         let problem = if lsp::server_name(&file).is_none() {
             Some("Names can be looked up in Rust, Python, and C/C++ files")
         } else if !line.line_no.is_some_and(is_current) {
-            Some("This line is not in the file any more, so it can't be looked up")
+            Some(LINE_IS_GONE)
         } else {
             None
         };
@@ -704,7 +729,7 @@ impl App {
             self.status_message = Some(problem.into());
             return Ok(());
         }
-        let mut names = lsp::names(line.source());
+        let mut names = lsp::names(&file, line.source());
         if names.len() > 1 {
             self.status_message = Some("Press the letter of a name (Esc: cancel)".into());
             self.names = Some((lookup, names));
@@ -747,6 +772,13 @@ impl App {
         };
         let root = self.repo.workdir();
         let file = root.join(&ds.file_path);
+        let text = git::read_text(&file).unwrap_or_default();
+        let index = line.line_no.unwrap_or(1) - 1;
+        // The agent may have changed the file while a name was being chosen
+        if text.split('\n').nth(index) != Some(line.source()) {
+            self.status_message = Some(LINE_IS_GONE.into());
+            return Ok(());
+        }
         // Not `file_entries`, which can be a commit's files. New files aren't tracked
         let changed = self.repo.get_file_statuses().unwrap_or_default();
         let changed = changed.iter().map(|e| root.join(&e.path));
@@ -758,8 +790,8 @@ impl App {
         ));
         self.lsp.ask(Question {
             lookup,
-            text: git::read_text(&file)?,
-            line: line.line_no.unwrap_or(1) - 1,
+            text,
+            line: index,
             before: line.source()[..name.start].to_string(),
             name: name.word.clone(),
             files: tracked
@@ -877,23 +909,24 @@ impl App {
     /// Go to a line of any file, and remember the way back. False if the cursor
     /// is there already.
     fn jump(&mut self, file: &Path, line: usize, list: Option<ReferencesState>) -> Result<bool> {
-        let Some(ds) = &self.diff_state else {
-            return Ok(false);
-        };
         // A library's file is outside the repository, and keeps its full path
         let path = file.strip_prefix(self.repo.workdir()).unwrap_or(file);
         let path = path.to_string_lossy().into_owned();
-        let at_cursor = ds.right_lines.get(ds.selection.cursor);
-        let is_there = ds.file_path == path && at_cursor.is_some_and(|l| l.line_no == Some(line));
-        if !is_there || list.is_some() {
-            self.trail.push(Place {
-                entry: self.selected_file_entry().cloned(),
-                diff: ds.clone(),
-                list,
-            });
-        }
-        if is_there {
-            return Ok(false);
+        // Nothing is shown if every change was committed in the meantime
+        if let Some(ds) = &self.diff_state {
+            let at_cursor = ds.right_lines.get(ds.selection.cursor);
+            let is_there =
+                ds.file_path == path && at_cursor.is_some_and(|l| l.line_no == Some(line));
+            if !is_there || list.is_some() {
+                self.trail.push(Place {
+                    entry: self.selected_file_entry().cloned(),
+                    diff: ds.clone(),
+                    list,
+                });
+            }
+            if is_there {
+                return Ok(false);
+            }
         }
         // Prefer the file's changes, unless they are of another version, where
         // the code is on another line
@@ -908,24 +941,29 @@ impl App {
                 break;
             }
         }
+        self.large_file_line = self.large_file_skipped.is_some().then_some((path, line));
         Ok(true)
     }
 
     /// Go to a line of the file that is shown. False if it isn't there, or
     /// isn't the expected `text`.
     fn go_to_line(&mut self, line: usize, text: Option<&str>) -> bool {
+        self.go_to_row(|ds, row| {
+            let l = &ds.right_lines[row];
+            l.line_no == Some(line) && text.is_none_or(|text| l.source() == text)
+        })
+    }
+
+    /// Go to the first row that is wanted. False if there is none.
+    fn go_to_row(&mut self, is_wanted: impl Fn(&DiffState, usize) -> bool) -> bool {
         let Some(ds) = &mut self.diff_state else {
             return false;
         };
-        let row = ds
-            .right_lines
-            .iter()
-            .position(|l| l.line_no == Some(line) && text.is_none_or(|text| l.source() == text));
-        let Some(row) = row else {
-            return false;
-        };
-        ds.go_to(row);
-        true
+        let row = (0..ds.right_lines.len()).find(|&row| is_wanted(ds, row));
+        if let Some(row) = row {
+            ds.go_to(row);
+        }
+        row.is_some()
     }
 
     // ── Review handlers ──────────────────────────────────────────────────────
@@ -1067,6 +1105,7 @@ impl App {
 
     /// Show a file, whether or not it has changes.
     fn open_file(&mut self, path: String) -> Result<()> {
+        self.trail.clear();
         let entry = self.file_entries.iter().position(|e| e.path == path);
         self.show_file(&path, entry)
     }
@@ -1130,19 +1169,21 @@ impl App {
         }
     }
 
-    fn load_comments(&mut self) {
+    /// Read what is on disk, since the same worktree may be open in another
+    /// stage-rs. False if that fails.
+    fn load_comments(&mut self) -> bool {
         self.agent_waiting = self.store.is_agent_waiting(self.repo.workdir());
-        self.comments = match self.store.pending(self.repo.workdir()) {
-            Ok(comments) => comments,
+        match self.store.pending(self.repo.workdir()) {
+            Ok(comments) => self.comments = comments,
             Err(e) => {
                 self.status_message = Some(format!("Cannot load review comments: {e}"));
-                Vec::new()
+                return false;
             }
-        };
+        }
+        true
     }
 
-    /// Change the unsent comments. Works on what is on disk, since the same
-    /// worktree may be open in another stage-rs.
+    /// Change the unsent comments. Works on what is on disk, as `load_comments`.
     fn change_comments(&mut self, change: impl FnOnce(&mut Vec<Comment>)) -> Result<()> {
         let mut comments = self.store.pending(self.repo.workdir())?;
         change(&mut comments);
@@ -1185,17 +1226,21 @@ impl App {
         if commit.as_ref().map(|c| c.oid) != self.commit.as_ref().map(|c| c.oid) {
             self.show_files_of(commit)?;
         }
-        self.open_file(comment.path.clone())?;
-        if let Some(ds) = &mut self.diff_state {
-            let row = (0..ds.left_lines.len()).find(|&row| comment.covers(ds, row));
-            match row {
-                Some(row) => {
-                    ds.go_to(row);
-                }
-                None => {
-                    self.status_message = Some("The commented lines have changed".into());
-                }
+        // It can be about the staged changes, the later ones, or both
+        let entries = self.file_entries.iter().enumerate();
+        let entries = entries.filter(|(_, e)| e.path == comment.path);
+        for entry in entries.map(|(i, _)| i).collect::<Vec<_>>() {
+            self.trail.clear();
+            self.show_file(&comment.path, Some(entry))?;
+            if self.go_to_row(|ds, row| comment.covers(ds, row)) {
+                return Ok(());
             }
+        }
+        self.open_file(comment.path.clone())?;
+        if self.large_file_skipped.is_some() {
+            self.large_file_line = Some((comment.path, comment.start));
+        } else if !self.go_to_row(|ds, row| comment.covers(ds, row)) && self.diff_state.is_some() {
+            self.status_message = Some("The commented lines have changed".into());
         }
         Ok(())
     }
@@ -1230,12 +1275,15 @@ impl App {
     fn handle_copy_review_prompt(&mut self) {
         let worktree = review::worktree_name(self.repo.workdir());
         // The last refresh may be a while ago
-        self.agent_waiting = self.store.is_agent_waiting(self.repo.workdir());
+        if !self.load_comments() {
+            return;
+        }
         if self.comments.is_empty() && !self.agent_waiting {
             self.status_message = Some(match self.store.last_prompt(self.repo.workdir()) {
                 Ok(last) => last.map_or(NO_COMMENTS.into(), |last| self.copy_again(&last)),
                 Err(e) => format!("Cannot load prompts: {e}"),
             });
+            self.store.mark_read(self.repo.workdir());
             return;
         }
         let sent = self.comments.clone();
@@ -1266,6 +1314,7 @@ impl App {
                     _ => format!("Sent {count} to the agent"),
                 })
         } else {
+            self.store.mark_read(self.repo.workdir());
             (self.clipboard)(&prompt)
                 .map(|how| format!("Copied a prompt with {count}{how} (Space s: copy again)"))
         };
@@ -1373,65 +1422,28 @@ impl App {
         self.load_selected_diff()
     }
 
-    fn handle_move_up(&mut self) -> Result<()> {
-        match &mut self.overlay {
-            Overlay::GitLog { selected, .. }
-            | Overlay::CommentList { selected }
-            | Overlay::References(ReferencesState { selected, .. })
-            | Overlay::PromptHistory(PromptHistoryState { selected, .. }) => {
-                if *selected > 0 {
-                    *selected -= 1;
-                }
-                return Ok(());
-            }
+    /// The selected row of the open popup, and how many rows it has.
+    fn overlay_row(&mut self) -> Option<(&mut usize, usize)> {
+        Some(match &mut self.overlay {
+            Overlay::GitLog { entries, selected } => (selected, entries.len()),
+            Overlay::CommentList { selected } => (selected, self.comments.len()),
+            Overlay::References(list) => (&mut list.selected, list.entries.len()),
+            Overlay::PromptHistory(list) => (&mut list.selected, list.entries.len()),
             // Gets its keys through handle_text_event
-            Overlay::FilePicker(_) => return Ok(()),
-            Overlay::None => {}
-        }
-
-        if self.active_panel == Panel::FileList {
-            return self.select_next_file(false);
-        }
-        self.move_cursor(-1, false);
-        Ok(())
+            Overlay::FilePicker(_) | Overlay::None => return None,
+        })
     }
 
-    fn handle_move_down(&mut self) -> Result<()> {
-        match &mut self.overlay {
-            Overlay::GitLog { entries, selected } => {
-                if *selected < entries.len().saturating_sub(1) {
-                    *selected += 1;
-                }
-                return Ok(());
-            }
-            Overlay::CommentList { selected } => {
-                if *selected < self.comments.len().saturating_sub(1) {
-                    *selected += 1;
-                }
-                return Ok(());
-            }
-            Overlay::References(ReferencesState {
-                entries, selected, ..
-            }) => {
-                if *selected < entries.len().saturating_sub(1) {
-                    *selected += 1;
-                }
-                return Ok(());
-            }
-            Overlay::PromptHistory(PromptHistoryState { entries, selected }) => {
-                if *selected < entries.len().saturating_sub(1) {
-                    *selected += 1;
-                }
-                return Ok(());
-            }
-            Overlay::FilePicker(_) => return Ok(()),
-            Overlay::None => {}
+    fn handle_move(&mut self, down: bool) -> Result<()> {
+        let step = if down { 1 } else { -1 };
+        if let Some((selected, count)) = self.overlay_row() {
+            let last = count.saturating_sub(1);
+            *selected = selected.saturating_add_signed(step).min(last);
+        } else if self.active_panel == Panel::FileList {
+            self.select_next_file(down)?;
+        } else {
+            self.move_cursor(step, false);
         }
-
-        if self.active_panel == Panel::FileList {
-            return self.select_next_file(true);
-        }
-        self.move_cursor(1, false);
         Ok(())
     }
 
@@ -1444,7 +1456,12 @@ impl App {
             let step = if down { 1 } else { count - 1 };
             self.selected_index = (self.selected_index + step) % count;
         }
-        self.load_selected_diff()
+        self.load_selected_diff()?;
+        // Not where the cursor was in the file's other changes
+        if let Some(ds) = &mut self.diff_state {
+            ds.go_to_hunk(0);
+        }
+        Ok(())
     }
 
     fn refresh(&mut self) -> Result<()> {
@@ -1478,10 +1495,11 @@ impl App {
 
     /// Where a file is in the list now.
     fn find_entry(&self, path: &str, status: &FileStatus) -> Option<usize> {
-        let mut entries = self.file_entries.iter();
-        let same_entry = entries.position(|e| e.path == path && e.status == *status);
-        // A file that moved sections (e.g. unstaged → staged) is still the same file
-        same_entry.or_else(|| self.file_entries.iter().position(|e| e.path == path))
+        let position = |is: &dyn Fn(&FileEntry) -> bool| self.file_entries.iter().position(is);
+        position(&|e| e.path == path && e.status == *status)
+            // A file that moved sections (e.g. unstaged → staged) is still the same file
+            .or_else(|| position(&|e| e.path == path))
+            .or_else(|| position(&|e| e.old_path.as_deref() == Some(path)))
     }
 
     /// Estimate the size of a file for the large-file check.
@@ -1500,15 +1518,15 @@ impl App {
 
     fn load_selected_diff(&mut self) -> Result<()> {
         self.large_file_skipped = None;
-        let (path, source) = if let Some(path) = &self.opened_file {
-            (path.clone(), DiffSource::WorkingTree)
+        let (path, old_path, source) = if let Some(path) = &self.opened_file {
+            (path.clone(), None, DiffSource::WorkingTree)
         } else if let Some(entry) = self.selected_file_entry() {
             let source = match (&self.commit, &entry.status) {
                 (Some(commit), _) => DiffSource::Commit(commit.oid),
                 (None, FileStatus::Staged(_)) => DiffSource::Staged,
                 _ => DiffSource::WorkingTree,
             };
-            (entry.path.clone(), source)
+            (entry.path.clone(), entry.old_path.clone(), source)
         } else {
             // Nothing selected (e.g. every change was committed) — drop stale views
             self.diff_state = None;
@@ -1531,7 +1549,10 @@ impl App {
             return Ok(());
         }
 
-        match self.repo.get_diff_content(&path, source) {
+        let content = self
+            .repo
+            .get_diff_content(&path, old_path.as_deref(), source);
+        match content {
             Ok((old, new)) => {
                 let mut hasher = DefaultHasher::new();
                 (&old, &new).hash(&mut hasher);
@@ -1546,6 +1567,7 @@ impl App {
                 let prev = self.diff_state.as_ref();
                 let mut ds = DiffState {
                     file_path: path,
+                    old_path,
                     left_lines,
                     right_lines,
                     hunks,
@@ -1762,13 +1784,16 @@ mod tests {
     #[test]
     fn test_viewed_worktree_deleted_keeps_running() {
         // `rm -rf` leaves git's metadata behind, `git worktree remove` doesn't
-        for remove_metadata in [false, true] {
+        for (remove_metadata, file) in [
+            (false, "agent.txt"),
+            (true, "agent.txt"),
+            (false, "hello.txt"), // without changes
+        ] {
             let tr = TestRepo::with_initial_commit();
             let (_dir, wt_path) = tr.add_worktree("feature-wt");
             std::fs::write(wt_path.join("agent.txt"), "agent work\n").unwrap();
             let mut app = App::new(&wt_path.to_string_lossy()).unwrap();
-            select_path(&mut app, "agent.txt");
-            app.update(Message::SwitchPanel).unwrap();
+            app.open_file(file.into()).unwrap();
 
             std::fs::remove_dir_all(&wt_path).unwrap();
             if remove_metadata {
@@ -1827,6 +1852,26 @@ mod tests {
         tr.write_file("big.txt", &format!("{big}the last line\n"));
         app.update(Message::AutoRefresh).unwrap();
         assert_eq!(right_side_text(&app).last().unwrap(), "the last line");
+    }
+
+    #[test]
+    fn test_going_to_a_line_of_a_large_file() {
+        let tr = TestRepo::with_initial_commit();
+        let line = "x".repeat(99) + "\n";
+        tr.add_and_commit("large.txt", &line.repeat(11_000), "add");
+        tr.write_file("hello.txt", "changed\n");
+        let mut app = App::new(&tr.path_str()).unwrap();
+        let found = [location(&tr.workdir().join("large.txt"), 9_000)];
+        app.show_definition("x", &found).unwrap();
+        app.update(Message::AutoRefresh).unwrap();
+        assert!(app.large_file_skipped.is_some() && app.diff_state.is_none());
+
+        app.update(Message::SwitchPanel).unwrap();
+        assert_eq!(app.active_panel, Panel::DiffView);
+        let ds = app.diff_state.as_ref().unwrap();
+        assert_eq!(ds.selection, Selection::at(8_999));
+        app.update(Message::Back).unwrap();
+        assert_eq!(app.diff_state.as_ref().unwrap().file_path, "hello.txt");
     }
 
     #[test]
@@ -2121,6 +2166,29 @@ mod tests {
     }
 
     #[test]
+    fn test_the_file_list_starts_at_the_first_change() {
+        let tr = TestRepo::with_initial_commit();
+        let text = |first: &str, last: &str| format!("{first}{}{last}", "same\n".repeat(30));
+        tr.add_and_commit("a.txt", &text("", ""), "add a");
+        tr.write_file("a.txt", &text("staged\n", ""));
+        tr.stage_all();
+        tr.write_file("a.txt", &text("staged\n", "later\n"));
+        let mut app = App::new(&tr.path_str()).unwrap();
+        let cursor = |app: &App| app.diff_state.as_ref().unwrap().selection;
+        use Message::*;
+
+        assert_eq!(cursor(&app), Selection::at(31));
+        app.update(MoveDown).unwrap();
+        assert_eq!(cursor(&app), Selection::at(0), "the staged change");
+
+        // Selected lines would pause the refresh of the file list
+        update_all(&mut app, &[SwitchPanel, ExtendDown]);
+        assert!(app.is_selecting());
+        app.update(SwitchPanel).unwrap();
+        assert!(!app.is_selecting());
+    }
+
+    #[test]
     fn test_cursor_stays_on_the_code_when_the_file_changes() {
         let tr = TestRepo::with_initial_commit();
         let lines = |from: usize| (from..=50).map(|i| format!("{i}\n")).collect::<String>();
@@ -2202,6 +2270,53 @@ mod tests {
         app.update(DeleteComment).unwrap();
         assert!(!app.overlay.is_active());
         assert!(app.store.pending(app.repo.workdir()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_comments_are_found_after_the_code_is_staged_or_committed() {
+        let tr = TestRepo::with_initial_commit();
+        tr.add_and_commit("a.txt", "one\ntwo\n", "add a");
+        tr.write_file("a.txt", "one\nnew\ntwo\n");
+        tr.stage_all();
+        tr.write_file("a.txt", "one\nnew\ntwo\nlast\n");
+        let data = tempfile::TempDir::new().unwrap();
+        let mut app = review_app(&tr.path_str(), &data);
+        use Message::*;
+
+        // On the staged change, which is second in the list
+        update_all(&mut app, &[MoveDown, SwitchPanel]);
+        assert_eq!(app.selection_label(), "a.txt:2");
+        write_comment(&mut app, "why?");
+        let find = |app: &mut App| {
+            update_all(app, &[SwitchPanel, MoveUp, OpenCommentList, GoToComment]);
+            assert_eq!(app.status_message, None);
+            assert_eq!(app.selection_label(), "a.txt:2");
+        };
+        find(&mut app);
+        tr.stage_all();
+        app.update(AutoRefresh).unwrap();
+        find(&mut app);
+        tr.add_and_commit("a.txt", "one\nnew\ntwo\nlast\n", "agent commit");
+        app.update(AutoRefresh).unwrap();
+        find(&mut app);
+    }
+
+    #[test]
+    fn test_two_windows_on_a_worktree_share_the_comments() {
+        let tr = TestRepo::with_initial_commit();
+        tr.write_file("a.txt", "a\n");
+        let data = tempfile::TempDir::new().unwrap();
+        let mut first = review_app(&tr.path_str(), &data);
+        let mut second = review_app(&tr.path_str(), &data);
+        use Message::*;
+
+        first.update(SwitchPanel).unwrap();
+        write_comment(&mut first, "Why?");
+        second.update(CopyReviewPrompt).unwrap();
+        assert!(COPIED.take().contains("Why?"));
+        // Not a second time from the window where it was written
+        first.update(AutoRefresh).unwrap();
+        assert!(first.comments.is_empty());
     }
 
     #[test]
@@ -2381,10 +2496,22 @@ mod tests {
         assert_eq!(ds.right_lines[0].source(), "/* \u{fffd} */");
         assert_eq!(file_line(&file, 2).as_deref(), Some("int f;"));
 
+        let is_hidden = |app: &mut App| {
+            app.status_message = None;
+            app.update(Message::AutoRefresh).unwrap();
+            assert!(app.diff_state.is_none());
+            assert_eq!(app.status_message.as_deref(), Some("Cannot diff: a.c"));
+        };
         std::fs::write(&file, b"\x89PNG\0").unwrap();
-        app.update(Message::AutoRefresh).unwrap();
-        assert!(app.diff_state.is_none());
-        assert_eq!(app.status_message.as_deref(), Some("Cannot diff: a.c"));
+        is_hidden(&mut app);
+        tr.stage_all();
+        is_hidden(&mut app);
+        // Staged, and then deleted
+        std::fs::remove_file(&file).unwrap();
+        let mut app = App::new(&tr.path_str()).unwrap();
+        let entry = app.selected_file_entry().unwrap();
+        assert_eq!(entry.status.short_label(), "D");
+        is_hidden(&mut app);
     }
 
     #[test]
@@ -2413,7 +2540,8 @@ mod tests {
         assert!(last(&app).prompt.contains("Why?"));
         assert_eq!(COPIED.take(), "");
         assert!(!app.agent_waiting && app.comments.is_empty());
-        assert_eq!(std::fs::read_dir(&waiting).unwrap().count(), 0);
+        // The agent had just been stopped, so the next `wait` gets the review
+        app.store.wait_for_review(&tr.workdir()).unwrap();
 
         // Nothing to say about the next round
         agent_waits(&mut app);
@@ -2494,6 +2622,29 @@ mod tests {
         app.show_definition("f", &[location(&lib, 5)]).unwrap();
         update_all(&mut app, &[SwitchPanel, MoveDown, SwitchPanel, Back]);
         assert_eq!(app.active_panel, Panel::FileList);
+    }
+
+    #[test]
+    fn test_the_way_back_ends_where_another_file_is_chosen() {
+        let tr = TestRepo::with_initial_commit();
+        tr.add_and_commit("lib.rs", "fn f() {}\n", "add lib");
+        tr.write_file("a.rs", "f();\n");
+        let mut app = App::new(&tr.path_str()).unwrap();
+        let found = [location(&tr.workdir().join("lib.rs"), 1)];
+        app.show_definition("f", &found).unwrap();
+        assert_eq!(app.trail.len(), 1);
+        app.open_file("hello.txt".into()).unwrap();
+        app.update(Message::Back).unwrap();
+        assert_eq!(app.active_panel, Panel::FileList);
+
+        // The answer can come when nothing is shown any more
+        tr.add_and_commit("a.rs", "f();\n", "agent commit");
+        app.opened_file = None;
+        app.update(Message::AutoRefresh).unwrap();
+        assert!(app.diff_state.is_none());
+        app.show_definition("f", &found).unwrap();
+        assert_eq!(app.diff_state.as_ref().unwrap().file_path, "lib.rs");
+        assert_eq!(app.status_message, None);
     }
 
     #[test]
@@ -2607,6 +2758,21 @@ mod tests {
         let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         app.handle_text_event(&Event::Key(esc)).unwrap();
         assert!(app.names.is_none() && app.looking_up.is_none());
+
+        // The agent works on while a name is being chosen
+        let a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+        for change in ["changed(x);\n", ""] {
+            tr.write_file("a.rs", "new(x);\n");
+            app.update(GoToDefinition).unwrap();
+            assert!(app.names.is_some());
+            match change {
+                "" => std::fs::remove_file(tr.workdir().join("a.rs")).unwrap(),
+                text => tr.write_file("a.rs", text),
+            }
+            app.handle_text_event(&Event::Key(a)).unwrap();
+            assert!(app.looking_up.is_none());
+            assert_eq!(app.status_message.as_deref(), Some(LINE_IS_GONE));
+        }
     }
 
     #[test]
@@ -2668,6 +2834,64 @@ mod tests {
         update_all(&mut app, &[CloseOverlay, CopyReviewPrompt]);
         let expected = format!("## 1. a.rs:2 in commit {}\n", &commit[..10]);
         assert!(COPIED.take().contains(&expected));
+    }
+
+    #[test]
+    fn test_the_view_follows_a_file_that_is_moved() {
+        let tr = TestRepo::with_initial_commit();
+        let text: String = (0..20).map(|i| format!("line {i}\n")).collect();
+        tr.add_and_commit("old.rs", &text, "add");
+        tr.write_file("hello.txt", "before it in the list, and then after it\n");
+        tr.write_file("old.rs", &text.replace("line 7", "changed"));
+        let mut app = App::new(&tr.path_str()).unwrap();
+        select_path(&mut app, "old.rs");
+        app.update(Message::ToggleBlame).unwrap();
+
+        let changed_lines = |app: &App| {
+            let ds = app.diff_state.as_ref().unwrap();
+            assert_eq!(ds.file_path, "a/new.rs");
+            assert_eq!(ds.old_path.as_deref(), Some("old.rs"));
+            let changed = ds.left_lines.iter().filter(|l| l.hunk_index.is_some());
+            let changed: Vec<_> = changed.filter(|l| l.line_no.is_some()).collect();
+            assert_eq!(changed.len(), 1);
+            assert_eq!(changed[0].source(), "line 7");
+            assert_eq!(app.blame_data.as_ref().unwrap().len(), 20);
+        };
+        std::fs::create_dir(tr.workdir().join("a")).unwrap();
+        std::fs::rename(tr.workdir().join("old.rs"), tr.workdir().join("a/new.rs")).unwrap();
+        app.update(Message::AutoRefresh).unwrap();
+        changed_lines(&app);
+        tr.stage_all();
+        app.update(Message::AutoRefresh).unwrap();
+        changed_lines(&app);
+
+        // Changed again after it was staged: the names are the same, and blame
+        // still has to look for the old one in the commit
+        let edited = text.replace("line 7", "changed") + "more\n";
+        tr.write_file("a/new.rs", &edited);
+        app.update(Message::AutoRefresh).unwrap();
+        let unstaged = app
+            .file_entries
+            .iter()
+            .position(|e| e.path == "a/new.rs" && matches!(e.status, FileStatus::Unstaged(_)));
+        app.selected_index = unstaged.unwrap();
+        app.load_selected_diff().unwrap();
+        let blame = app.blame_data.as_ref().unwrap();
+        assert_eq!(blame.len(), 20);
+        assert_eq!(blame[7].hash, "staged");
+        assert_ne!(blame[8].hash, "staged");
+
+        let head = tr.repo.head().unwrap().peel_to_commit().unwrap();
+        let tree = tr.repo.index().unwrap().write_tree().unwrap();
+        let tree = tr.repo.find_tree(tree).unwrap();
+        let sig = tr.repo.signature().unwrap();
+        tr.repo
+            .commit(Some("HEAD"), &sig, &sig, "move", &tree, &[&head])
+            .unwrap();
+        let commit = app.repo.get_log(1).unwrap().remove(0);
+        app.show_files_of(Some(commit)).unwrap();
+        select_path(&mut app, "a/new.rs");
+        changed_lines(&app);
     }
 
     #[test]

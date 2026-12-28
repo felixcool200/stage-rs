@@ -11,6 +11,12 @@ set -euo pipefail
 
 TARGET="${1:-/tmp/stage-rs-test-repo}"
 
+# Only the default folder is certain to be a throwaway
+if [ $# -gt 0 ] && [ -e "$TARGET" ]; then
+    echo "error: $TARGET already exists" >&2
+    exit 1
+fi
+
 rm -rf "$TARGET"
 mkdir -p "$TARGET"
 cd "$TARGET"

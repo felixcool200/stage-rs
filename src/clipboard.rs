@@ -12,13 +12,26 @@ const TOOLS: &[Tool] = &[
     ("xsel", &["--clipboard", "--input"]),
 ];
 
-/// Copy with a tool, or else through the terminal, which also works over SSH.
-/// Returns how, to add to a message: a terminal doesn't tell if it refuses.
+/// Copy with a tool, or else through the terminal. Returns how, to add to a
+/// message: a terminal doesn't tell if it refuses.
 pub fn copy_to_clipboard(text: &str) -> Result<&'static str> {
-    if copy_with(TOOLS, text) {
+    let is_remote = ["SSH_CONNECTION", "SSH_TTY"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some());
+    copy(TOOLS, &mut std::io::stdout(), is_remote, text)
+}
+
+fn copy(
+    tools: &[Tool],
+    terminal: &mut impl Write,
+    is_remote: bool,
+    text: &str,
+) -> Result<&'static str> {
+    // Over SSH, a tool may only reach the clipboard of the remote computer
+    if copy_with(tools, text) && !is_remote {
         return Ok("");
     }
-    copy_through_terminal(&mut std::io::stdout(), text)?;
+    copy_through_terminal(terminal, text)?;
     Ok(" through the terminal")
 }
 
@@ -86,6 +99,21 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "text");
 
         assert!(!copy_with(&[missing, failing], "text"));
+    }
+
+    #[test]
+    fn test_the_terminal_is_used_over_ssh_or_without_a_tool() {
+        let works: Tool = ("true", &[]);
+        for (tools, is_remote, expected) in [
+            (&[works][..], false, ""),
+            (&[works], true, " through the terminal"),
+            (&[], false, " through the terminal"),
+        ] {
+            let mut sent = Vec::new();
+            let how = copy(tools, &mut sent, is_remote, "").unwrap();
+            assert_eq!(how, expected);
+            assert_eq!(sent.is_empty(), expected.is_empty());
+        }
     }
 
     #[test]

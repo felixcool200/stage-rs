@@ -5,6 +5,11 @@ use color_eyre::{
 use git2::{Oid, Repository, Tree};
 use similar::{Algorithm, ChangeTag, TextDiff};
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// Comparing texts with little in common can take many seconds. After this, the
+/// rest is shown as replaced.
+const DIFF_TIMEOUT: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone)]
 pub struct DiffLine {
@@ -84,27 +89,31 @@ impl DiffSource {
     }
 }
 
-/// The old and new content of a file.
+/// The old and new content of a file. `old_path` is where it was, if it was
+/// renamed.
 pub fn get_diff_content(
     repo: &Repository,
     path: &str,
+    old_path: Option<&str>,
     source: DiffSource,
 ) -> Result<(String, String)> {
-    match source {
+    let old_path = old_path.unwrap_or(path);
+    let (old, new) = match source {
         DiffSource::Staged => {
-            let head_content = get_head_content(repo, path).unwrap_or_default();
+            let head_content = get_head_content(repo, old_path).unwrap_or_default();
             let index_content = get_index_content(repo, path).unwrap_or_default();
-            Ok((head_content, index_content))
+            (head_content, index_content)
         }
         DiffSource::Commit(oid) => {
             let commit = repo.find_commit(oid)?;
             // A missing file was added or deleted
-            let content = |tree: &Tree| get_tree_content(repo, tree, path).unwrap_or_default();
+            let content =
+                |tree: &Tree, path| get_tree_content(repo, tree, path).unwrap_or_default();
             let old = match commit.parent(0) {
-                Ok(parent) => content(&parent.tree()?),
+                Ok(parent) => content(&parent.tree()?, old_path),
                 Err(_) => String::new(),
             };
-            Ok((old, content(&commit.tree()?)))
+            (old, content(&commit.tree()?, path))
         }
         DiffSource::WorkingTree => {
             let workdir = repo.workdir().ok_or_else(|| eyre!("bare repo"))?;
@@ -126,13 +135,22 @@ pub fn get_diff_content(
                 return Ok((workdir_content.clone(), workdir_content));
             }
 
-            let index_content = get_index_content(repo, path)
-                .or_else(|_| get_head_content(repo, path))
-                .unwrap_or_default();
+            let index_content =
+                get_index_content(repo, old_path).or_else(|_| get_head_content(repo, old_path));
+            let exists = index_content.is_ok() || full_path.symlink_metadata().is_ok();
+            ensure!(exists, "no such file");
 
-            Ok((index_content, workdir_content))
+            (index_content.unwrap_or_default(), workdir_content)
         }
-    }
+    };
+    ensure!(!is_binary(old.as_bytes()), "binary file");
+    ensure!(!is_binary(new.as_bytes()), "binary file");
+    Ok((old, new))
+}
+
+/// Git also takes a zero byte to mean that a file is binary.
+fn is_binary(content: &[u8]) -> bool {
+    content.contains(&0)
 }
 
 /// Size in bytes of a file in a commit, or 0 if it isn't there.
@@ -145,12 +163,14 @@ pub fn commit_file_size(repo: &Repository, commit: Oid, path: &str) -> u64 {
     size().unwrap_or(0)
 }
 
+/// The version of a file in the index: staged, or else committed.
+pub fn index_blob(repo: &Repository, path: &str) -> Option<Oid> {
+    Some(repo.index().ok()?.get_path(Path::new(path), 0)?.id)
+}
+
 fn get_index_content(repo: &Repository, path: &str) -> Result<String> {
-    let index = repo.index()?;
-    let entry = index
-        .get_path(Path::new(path), 0)
-        .ok_or_else(|| eyre!("file not in index"))?;
-    let blob = repo.find_blob(entry.id)?;
+    let id = index_blob(repo, path).ok_or_else(|| eyre!("file not in index"))?;
+    let blob = repo.find_blob(id)?;
     Ok(String::from_utf8_lossy(blob.content()).to_string())
 }
 
@@ -171,15 +191,15 @@ fn get_tree_content(repo: &Repository, tree: &Tree, path: &str) -> Result<String
 /// Read a file on disk. Older code isn't always UTF-8: other bytes become "�".
 pub fn read_text(file: &Path) -> Result<String> {
     let bytes = std::fs::read(file)?;
-    // Git also takes a zero byte to mean that a file is binary
-    ensure!(!bytes.contains(&0), "binary file");
+    ensure!(!is_binary(&bytes), "binary file");
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Where a line (counted from 0) is after the file changed. For a line that is
 /// gone, this is where it was.
 pub fn follow_line(old: &[String], new: &[String], line: usize) -> usize {
-    let changes = similar::capture_diff_slices(Algorithm::Myers, old, new);
+    let deadline = Some(Instant::now() + DIFF_TIMEOUT);
+    let changes = similar::capture_diff_slices_deadline(Algorithm::Myers, old, new, deadline);
     let change = changes.iter().find(|c| c.old_range().contains(&line));
     change.map_or(0, |c| {
         let offset = line - c.old_range().start;
@@ -189,7 +209,9 @@ pub fn follow_line(old: &[String], new: &[String], line: usize) -> usize {
 
 /// Compute side-by-side diff lines and hunks.
 pub fn compute_diff(old: &str, new: &str) -> (Vec<DiffLine>, Vec<DiffLine>, Vec<Hunk>) {
-    let diff = TextDiff::from_lines(old, new);
+    let diff = TextDiff::configure()
+        .timeout(DIFF_TIMEOUT)
+        .diff_lines(old, new);
     let mut left_lines = Vec::new();
     let mut right_lines = Vec::new();
     let mut hunks = Vec::new();
@@ -280,6 +302,26 @@ mod tests {
         let numbers = |lines: &[DiffLine]| lines.iter().map(|l| l.line_no).collect::<Vec<_>>();
         assert_eq!(numbers(&left), [Some(1), Some(2), None, None, Some(3)]);
         assert_eq!(numbers(&right), [Some(1), None, Some(2), Some(3), Some(4)]);
+    }
+
+    #[test]
+    fn test_a_rewritten_file_is_compared_in_time_and_in_full() {
+        let text = |step: usize| -> String {
+            let words = (0..20_000).map(|i| (i * step) % 997);
+            words.map(|n| format!("some text {n}\n")).collect()
+        };
+        let (old, new) = (text(7), text(13));
+        let begun = Instant::now();
+        let (left, right, _) = compute_diff(&old, &new);
+        let lines: Vec<String> = old.lines().map(String::from).collect();
+        let new_lines: Vec<String> = new.lines().map(String::from).collect();
+        follow_line(&lines, &new_lines, 10_000);
+        // It took minutes in a debug build
+        assert!(begun.elapsed() < Duration::from_secs(10));
+        for (side, text) in [(left, old), (right, new)] {
+            let lines = side.iter().filter(|l| l.line_no.is_some());
+            assert!(lines.map(DiffLine::source).eq(text.lines()));
+        }
     }
 
     #[test]

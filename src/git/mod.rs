@@ -56,8 +56,17 @@ impl GitRepo {
         status::tracked_files(&self.repo)
     }
 
-    pub fn get_diff_content(&self, path: &str, source: DiffSource) -> Result<(String, String)> {
-        diff::get_diff_content(&self.repo, path, source)
+    pub fn get_diff_content(
+        &self,
+        path: &str,
+        old_path: Option<&str>,
+        source: DiffSource,
+    ) -> Result<(String, String)> {
+        diff::get_diff_content(&self.repo, path, old_path, source)
+    }
+
+    pub fn index_blob(&self, path: &str) -> Option<Oid> {
+        diff::index_blob(&self.repo, path)
     }
 
     pub fn get_log(&self, max_count: usize) -> Result<Vec<LogEntry>> {
@@ -80,8 +89,13 @@ impl GitRepo {
         self.repo.find_commit(commit).ok()?.parent_id(0).ok()
     }
 
-    pub fn get_blame(&self, path: &str, at: Option<Oid>) -> Result<Vec<BlameLine>> {
-        log::get_blame(&self.repo, path, at)
+    pub fn get_blame(
+        &self,
+        path: &str,
+        at: Option<Oid>,
+        staged: Option<Oid>,
+    ) -> Result<Vec<BlameLine>> {
+        log::get_blame(&self.repo, path, at, staged)
     }
 
     pub fn workdir(&self) -> &Path {

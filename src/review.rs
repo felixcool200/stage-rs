@@ -70,15 +70,23 @@ impl Comment {
     }
 
     /// Whether this comment is about the given diff row. The text has to match
-    /// too, so the marker disappears rather than moves to unrelated code.
+    /// too, so the marker disappears rather than moves to unrelated code. It can
+    /// have been added then, and be unchanged now that it is committed.
     pub fn covers(&self, ds: &DiffState, row: usize) -> bool {
-        let (left, right) = (&ds.left_lines[row], &ds.right_lines[row]);
-        let line = if self.removed { left } else { right };
+        let lines = if self.removed {
+            &ds.left_lines
+        } else {
+            &ds.right_lines
+        };
+        let line = &lines[row];
+        let is_line = |quoted: &String| {
+            quoted.starts_with('-') == self.removed && quoted.get(1..) == Some(line.source())
+        };
         self.path == ds.file_path
             && line
                 .line_no
                 .is_some_and(|n| (self.start..=self.end).contains(&n))
-            && self.excerpt.contains(&diff_format(left, right))
+            && self.excerpt.iter().any(is_line)
             && self.commit == ds.source.commit().map(|oid| oid.to_string())
     }
 
@@ -309,10 +317,16 @@ impl Store {
     }
 
     /// Exists while an agent waits for a review of `worktree`. Sending the
-    /// review deletes it.
+    /// review turns it into the `unread_file`.
     fn waiting_file(&self, worktree: &Path) -> PathBuf {
         let name = worktree_name(worktree).replace('/', "%");
         self.root.join("waiting").join(format!("{name}.pid"))
+    }
+
+    /// Exists from when a review is sent to an agent until an agent has it. The
+    /// one that waited may have been stopped just before.
+    fn unread_file(&self, worktree: &Path) -> PathBuf {
+        self.waiting_file(worktree).with_extension("unread")
     }
 
     /// Comments on `worktree` that haven't been sent yet.
@@ -376,8 +390,12 @@ impl Store {
         for entry in entries {
             let file = entry?.path();
             if file.extension().is_some_and(|ext| ext == "md") {
-                let content = std::fs::read_to_string(&file)
-                    .wrap_err_with(|| format!("read {}", file.display()))?;
+                let content = match std::fs::read(&file) {
+                    // Deleted just now, or an editor's lock file: a link to nothing
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    content => content.wrap_err_with(|| format!("read {}", file.display()))?,
+                };
+                let content = String::from_utf8_lossy(&content);
                 prompts.extend(SavedPrompt::parse(file, &content));
             }
         }
@@ -392,8 +410,12 @@ impl Store {
         Ok(prompts.find(|p| p.get("worktree") == name))
     }
 
-    /// Block until a review of `worktree` is sent. It is then the last prompt.
+    /// Block until there is a review of `worktree` that no agent has read. It is
+    /// then the last prompt.
     pub fn wait_for_review(&self, worktree: &Path) -> Result<()> {
+        if self.unread_file(worktree).exists() {
+            return Ok(());
+        }
         self.start_waiting(worktree)?;
         while self.keep_waiting(worktree)? {
             std::thread::sleep(WAIT_POLL);
@@ -432,7 +454,13 @@ impl Store {
     /// Let the waiting agent have the prompt that was saved last.
     pub fn release_agent(&self, worktree: &Path) -> Result<()> {
         let path = self.waiting_file(worktree);
-        std::fs::remove_file(&path).wrap_err_with(|| format!("delete {}", path.display()))
+        std::fs::rename(&path, self.unread_file(worktree))
+            .wrap_err_with(|| format!("rename {}", path.display()))
+    }
+
+    /// The last prompt has reached the agent, or the user copied it.
+    pub fn mark_read(&self, worktree: &Path) {
+        let _ = std::fs::remove_file(self.unread_file(worktree));
     }
 
     /// Record how a prompt turned out. Rereads the file first, to keep edits
@@ -569,6 +597,11 @@ mod tests {
         assert!(!store.keep_waiting(worktree).unwrap(), "review sent");
         assert!(!store.is_agent_waiting(worktree), "not created again");
 
+        // Stopped before it saw that: the next one gets the review at once
+        store.wait_for_review(worktree).unwrap();
+        store.mark_read(worktree);
+        assert!(!store.unread_file(worktree).exists());
+
         // Killed while waiting: the file stays, but nobody touches it
         store.start_waiting(worktree).unwrap();
         let file = std::fs::File::options()
@@ -590,6 +623,26 @@ mod tests {
         let store = Store::at(dir.path().to_path_buf());
         write_file(&store.pending_file(Path::new("/a")), "{oops").unwrap();
         assert!(store.pending(Path::new("/a")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_prompts_are_found_while_one_is_edited() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::at(dir.path().to_path_buf());
+        let meta = [("worktree", "/a")];
+        store.save_prompt("one", &meta, 0).unwrap();
+        // The lock file that Emacs makes, and a note in another encoding
+        let lock = store.prompt_dir().join(".#1970-01-01T00-00-00.md");
+        std::os::unix::fs::symlink("someone@host.1:2", lock).unwrap();
+        let mut two = store.save_prompt("two", &meta, 60).unwrap().to_file();
+        two.push_str("note: f");
+        let two = [two.as_bytes(), b"\xf6r"].concat();
+        std::fs::write(store.prompt_dir().join("1970-01-01T00-01-00.md"), two).unwrap();
+
+        let last = store.last_prompt(Path::new("/a")).unwrap().unwrap();
+        assert_eq!(last.prompt, "twonote: f\u{fffd}r");
+        assert_eq!(store.prompts().unwrap().len(), 2);
     }
 
     #[test]

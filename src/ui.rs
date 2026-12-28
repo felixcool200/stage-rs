@@ -6,6 +6,7 @@ mod status_bar;
 
 use crate::app::{App, DiffState};
 use crate::theme::Theme;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState};
@@ -50,6 +51,14 @@ pub(crate) fn render_list(
     frame.render_stateful_widget(list, area, &mut state);
 }
 
+/// The part of a line that is on screen. The rest can be very long, and finding
+/// the colours of text is slow.
+pub(crate) fn visible_columns(line: &str, first: usize, width: u16) -> &str {
+    let skip = |s: &str, n| s.char_indices().nth(n).map_or(s.len(), |(i, _)| i);
+    let line = &line[skip(line, first)..];
+    &line[..skip(line, width.into())]
+}
+
 pub fn render(app: &App, frame: &mut Frame) {
     // Clear entire frame to avoid stale overlay artifacts
     frame.render_widget(Clear, frame.area());
@@ -85,6 +94,25 @@ pub fn render(app: &App, frame: &mut Frame) {
 
     // Render overlay on top
     popup::render(app, frame);
+    show_control_characters(frame.buffer_mut());
+}
+
+/// A terminal obeys control characters. The code under review could use them to
+/// change the screen or the clipboard, so show a symbol instead.
+fn show_control_characters(buffer: &mut Buffer) {
+    for cell in &mut buffer.content {
+        if cell.symbol().contains(char::is_control) {
+            let symbols = cell.symbol().chars().map(|c| match c {
+                '\t' => ' ',
+                // Unicode has a picture of each, such as "␛"
+                '\0'..='\x1f' => char::from_u32(0x2400 + c as u32).unwrap_or(' '),
+                c if c.is_control() => '\u{fffd}',
+                c => c,
+            });
+            let symbols: String = symbols.collect();
+            cell.set_symbol(&symbols);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -94,6 +122,42 @@ mod tests {
     use crate::git::test_helpers::TestRepo;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+
+    #[test]
+    fn test_the_terminal_gets_no_control_characters() {
+        let tr = TestRepo::with_initial_commit();
+        // Would replace the reviewer's clipboard
+        let code = "a\x1b]52;c;eA==\x07b\u{9b}\r\n";
+        tr.write_file("\x1b[2J.rs", code);
+        tr.write_file("a.txt", code);
+        let mut app = App::new(&tr.path_str()).unwrap();
+        app.update(Message::SwitchPanel).unwrap();
+        app.update(Message::WriteComment).unwrap();
+        let paste = crossterm::event::Event::Paste("\tif x\x1b".into());
+        app.handle_text_event(&paste).unwrap();
+
+        let mut terminal = Terminal::new(TestBackend::new(110, 20)).unwrap();
+        for _ in 0..2 {
+            terminal.draw(|frame| render(&app, frame)).unwrap();
+            let cells = &terminal.backend().buffer().content;
+            assert!(!cells.iter().any(|c| c.symbol().contains(char::is_control)));
+            let screen = terminal.backend().to_string();
+            assert!(screen.contains("␛[2J.rs"), "{screen}");
+            assert!(screen.contains("a␛]52;c;eA==␇b\u{fffd}␍"), "{screen}");
+            // The file with colours, and then the one without
+            app.draft = None;
+            app.update(Message::SwitchPanel).unwrap();
+            app.update(Message::MoveDown).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_visible_columns() {
+        for (first, width, expected) in [(0, 9, "åäö x"), (1, 2, "äö"), (4, 9, "x"), (7, 1, "")]
+        {
+            assert_eq!(visible_columns("åäö x", first, width), expected);
+        }
+    }
 
     #[test]
     fn test_new_and_unchanged_files_use_the_full_width() {

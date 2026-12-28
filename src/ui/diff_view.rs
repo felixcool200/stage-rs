@@ -4,6 +4,7 @@ use crate::lsp;
 use crate::review;
 use crate::syntax;
 use crate::theme::Theme;
+use crate::ui::visible_columns;
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -55,7 +56,7 @@ pub fn render_left(app: &App, frame: &mut Frame, area: Rect) {
             if let Some(blame) = blame_data {
                 let blame_line = dl.line_no.and_then(|n| blame.get(n - 1));
                 if let Some(bl) = blame_line {
-                    let annotation = format!("{} {:>8} ", bl.hash, truncate_str(&bl.author, 8));
+                    let annotation = format!("{:7} {:>8} ", bl.hash, truncate_str(&bl.author, 8));
                     spans.push(Span::styled(annotation, Style::default().fg(theme.fg_dim)));
                 } else {
                     spans.push(Span::styled("                  ", Style::default()));
@@ -63,7 +64,7 @@ pub fn render_left(app: &App, frame: &mut Frame, area: Rect) {
             }
 
             spans.push(Span::styled(line_num, num_style));
-            let visible = skip_chars(&dl.content, ds.h_scroll);
+            let visible = visible_columns(&dl.content, ds.h_scroll, area.width);
             push_highlighted_content(app, visible, &dl.kind, text_style, &mut spans);
             Line::from(spans)
         })
@@ -120,8 +121,12 @@ pub fn render_right(app: &App, frame: &mut Frame, area: Rect) {
             } else {
                 format!(" [hunk {}/{}]", ds.current_hunk() + 1, ds.hunks.len())
             };
+            let was = match &ds.old_path {
+                Some(old) => format!(" (was {})", review::short_path(old)),
+                None => String::new(),
+            };
             format!(
-                " {side}{}{staged}{mode_info} ",
+                " {side}{}{was}{staged}{mode_info} ",
                 review::short_path(&ds.file_path)
             )
         }
@@ -178,7 +183,7 @@ pub fn render_right(app: &App, frame: &mut Frame, area: Rect) {
             let (num_style, text_style) = line_styles(&dl.kind, current, theme);
 
             let mut spans = vec![Span::styled(line_num, num_style)];
-            let visible = skip_chars(&dl.content, ds.h_scroll);
+            let visible = visible_columns(&dl.content, ds.h_scroll, area.width);
             push_highlighted_content(app, visible, &dl.kind, text_style, &mut spans);
             Line::from(spans)
         })
@@ -223,7 +228,7 @@ fn label_names(app: &App, ds: &DiffState, frame: &mut Frame, panel: Rect) {
         if before.chars().count() < ds.h_scroll {
             continue;
         }
-        let x = text_start + Span::raw(skip_chars(&before, ds.h_scroll)).width();
+        let x = text_start + Span::raw(visible_columns(&before, ds.h_scroll, panel.width)).width();
         let y = row.saturating_sub(ds.scroll);
         if x < inner.width as usize && y < inner.height as usize {
             frame.buffer_mut()[(inner.x + x as u16, inner.y + y as u16)]
@@ -256,15 +261,6 @@ fn in_current_hunk(ds: &DiffState, row: usize) -> bool {
 }
 
 /// Push syntax-highlighted spans for a line's content, falling back to a single styled span.
-/// Return the substring after skipping `n` characters (char-aware).
-fn skip_chars(s: &str, n: usize) -> &str {
-    if n == 0 {
-        return s;
-    }
-    let byte_offset = s.char_indices().nth(n).map(|(i, _)| i).unwrap_or(s.len());
-    &s[byte_offset..]
-}
-
 fn push_highlighted_content<'a>(
     app: &App,
     content: &'a str,

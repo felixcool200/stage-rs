@@ -8,16 +8,19 @@ const AUTO_REFRESH_SECS: u64 = 2;
 
 pub fn poll_event(app: &App) -> Result<Option<Message>> {
     // Don't auto-refresh while an overlay is open or lines are being selected
-    if !app.overlay.is_active()
-        && !app.is_selecting()
-        && app.last_refresh.elapsed() >= Duration::from_secs(AUTO_REFRESH_SECS)
-    {
+    let is_paused = app.overlay.is_active() || app.is_selecting();
+    let interval = Duration::from_secs(AUTO_REFRESH_SECS);
+    let remaining = interval.saturating_sub(app.last_refresh.elapsed());
+    if remaining.is_zero() && !is_paused {
         return Ok(Some(Message::AutoRefresh));
     }
 
-    let remaining =
-        Duration::from_secs(AUTO_REFRESH_SECS).saturating_sub(app.last_refresh.elapsed());
-    let timeout = remaining.min(Duration::from_millis(250));
+    let longest = Duration::from_millis(250);
+    let timeout = if is_paused {
+        longest
+    } else {
+        remaining.min(longest)
+    };
 
     if !event::poll(timeout)? {
         return Ok(None);

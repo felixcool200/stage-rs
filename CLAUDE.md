@@ -39,8 +39,8 @@ When an overlay is active, `event.rs` picks that overlay's `InputContext`; other
 ### Key modules
 
 - **`app.rs`** — Central state (`App` struct), `Message` enum, `Overlay` enum for modal popups, and `DiffState` for diff navigation. This is the largest file and the heart of the app.
-- **`git/`** — All git2 interactions behind a `GitRepo` wrapper, all read-only. `diff.rs` computes side-by-side diffs using the `similar` crate. `log.rs` has the commit log and blame. `DiffSource` says which change of a file is shown: working tree, staged, or a commit. `status.rs` builds the file list. `test_helpers.rs` (cfg(test) only) provides the `TestRepo` fixture used across the suite.
-- **`review.rs`** — `Comment` (line range, quoted code, text), `build_prompt`, and `Store`, which keeps unsent comments as JSON per worktree and sent prompts as Markdown files with metadata on top. A file in `waiting/` that `stage-rs wait` keeps touching shows that an agent waits; sending the review deletes it, and `wait` then prints the last prompt. `App::new` uses a dummy store in tests; set `app.store` to a temp dir when a test saves anything.
+- **`git/`** — All git2 interactions behind a `GitRepo` wrapper, all read-only. `diff.rs` computes side-by-side diffs using the `similar` crate. `log.rs` has the commit log and blame. `DiffSource` says which change of a file is shown: working tree, staged, or a commit. `status.rs` builds the file list from the same diffs as `git status`, renames included. `test_helpers.rs` (cfg(test) only) provides the `TestRepo` fixture used across the suite.
+- **`review.rs`** — `Comment` (line range, quoted code, text), `build_prompt`, and `Store`, which keeps unsent comments as JSON per worktree and sent prompts as Markdown files with metadata on top. A file in `waiting/` that `stage-rs wait` keeps touching shows that an agent waits; sending the review renames it to `.unread`, and `wait` then prints the last prompt. `.unread` is there until an agent has the review, so a `wait` that starts too late still gets it. `App::new` uses a dummy store in tests; set `app.store` to a temp dir when a test saves anything.
 - **`lsp.rs`** — Go to definition and references. One thread per language server, started by the first question to it, so a slow server never blocks the screen; the main loop collects the answer with `App::check_lookup`. `SERVERS` lists the languages. A newer question cancels the one being answered. A list of uses is answered at once, and which function each use is in (`Location::scope`) follows file by file. Servers can answer too early with too little: see `answer`, `read_mentions`, `drop_old_uses`, and `tell_changes` for what each needs. The servers can write their own files in the repository (`target/`, `.clangd/`, `.cache/`); stage-rs itself still writes nothing.
 - **`text_input.rs`** — Multi-line text editing for the comment box.
 - **`overlays/`** — Overlays that own their renderer, and their state where they have any: `comment_draft.rs`, `comment_list.rs`, `file_picker.rs`, `prompt_history.rs`, `references.rs`. Other overlays still live inline in `app.rs` / `ui/popup.rs`.
@@ -63,12 +63,12 @@ The viewer only learns about changes by polling: auto-refresh runs every 2 sec, 
 
 ### Clipboard
 
-Text is copied by piping it to system clipboard tools (`wl-copy`, `xclip`, or `xsel`), or else with the escape sequence OSC 52, which also works over SSH — no clipboard library dependency. A terminal doesn't answer, so messages say when the text went that way.
+Text is copied by piping it to system clipboard tools (`wl-copy`, `xclip`, or `xsel`), or else, and always over SSH, with the escape sequence OSC 52 — no clipboard library dependency. A terminal doesn't answer, so messages say when the text went that way.
 
 ## Dependencies
 
 - **ratatui 0.29** + **crossterm 0.28** — TUI framework and terminal backend
-- **git2 0.19** — libgit2 bindings (all git operations).
+- **git2 0.19** — libgit2 bindings (all git operations), without its SSH and HTTPS features. Don't use its `blame_buffer`: it mixes up the lines.
 - **similar 2** — Text diffing engine (with `text` feature)
 - **color-eyre 0.6** — Error handling
 - **serde 1** + **serde_json 1** — Storage of unsent review comments, and messages to language servers
@@ -80,6 +80,7 @@ Text is copied by piping it to system clipboard tools (`wl-copy`, `xclip`, or `x
 
 - `Overlay` variants: GitLog, CommentList, PromptHistory, References, FilePicker. Each has an `InputContext` in `keymap.rs` and a renderer in `ui/popup.rs` or `overlays/`.
 - `DiffLine.content` has tabs expanded for display. Use `source()` for text that leaves the app, and `line_no` for file line numbers; display rows are not file lines.
+- Control characters in reviewed code must never reach the terminal. `ui::render` replaces them in the finished frame, so views can draw text as it is.
 - There is no selection mode: `DiffState.selection` is always there, usually one row (the cursor). Keys by themselves act on the code at the cursor; the Space menu (`build_which_key_entries`) is for the whole review and rarer commands.
 - `App.pending_editor` is set by `Message::OpenEditor`; the main loop then hands the terminal to `$EDITOR` and takes it back when it exits.
 - `App.commit` is the commit being reviewed. Its files then fill `file_entries`, so the file list, diff, and comments work the same as for uncommitted changes. `Comment.commit` ties a comment to it.

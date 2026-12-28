@@ -1,10 +1,13 @@
 use color_eyre::Result;
-use git2::{Delta, DiffOptions, Oid, Repository, Status, StatusOptions};
-use std::collections::HashMap;
+use git2::{
+    Delta, Diff, DiffFile, DiffFindOptions, DiffOptions, ErrorCode, Oid, Patch, Repository,
+};
 
 #[derive(Debug, Clone)]
 pub struct FileEntry {
     pub path: String,
+    /// Where the file was, if it was renamed
+    pub old_path: Option<String>,
     pub status: FileStatus,
     pub insertions: usize,
     pub deletions: usize,
@@ -63,6 +66,10 @@ impl FileStatus {
     }
 }
 
+/// Finding renames compares each deleted file with each new one, at every
+/// refresh. Git also stops looking when there are very many.
+const MAX_RENAME_PAIRS: usize = 10_000;
+
 /// Every file in the index, sorted by path. Submodules are left out.
 pub fn tracked_files(repo: &Repository) -> Result<Vec<String>> {
     const SUBMODULE: u32 = 0o160000;
@@ -77,116 +84,26 @@ pub fn tracked_files(repo: &Repository) -> Result<Vec<String>> {
     Ok(files)
 }
 
+/// The uncommitted changes. A file can be both staged and changed after that.
 pub fn get_file_statuses(repo: &Repository) -> Result<Vec<FileEntry>> {
-    let mut opts = StatusOptions::new();
-    opts.include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .include_unmodified(false);
-
-    let statuses = repo.statuses(Some(&mut opts))?;
-    let mut entries = Vec::new();
-
-    for entry in statuses.iter() {
-        let path = entry.path().unwrap_or("").to_string();
-        let s = entry.status();
-
-        // Check for conflicts first
-        if s.contains(Status::CONFLICTED) {
-            entries.push(FileEntry {
-                path: path.clone(),
-                status: FileStatus::Conflict,
-                insertions: 0,
-                deletions: 0,
-            });
-            continue;
-        }
-
-        // Staged changes (index vs HEAD)
-        if s.contains(Status::INDEX_NEW) {
-            entries.push(FileEntry {
-                path: path.clone(),
-                status: FileStatus::Staged(ChangeKind::Added),
-                insertions: 0,
-                deletions: 0,
-            });
-        } else if s.intersects(Status::INDEX_MODIFIED | Status::INDEX_TYPECHANGE) {
-            entries.push(FileEntry {
-                path: path.clone(),
-                status: FileStatus::Staged(ChangeKind::Modified),
-                insertions: 0,
-                deletions: 0,
-            });
-        } else if s.contains(Status::INDEX_DELETED) {
-            entries.push(FileEntry {
-                path: path.clone(),
-                status: FileStatus::Staged(ChangeKind::Deleted),
-                insertions: 0,
-                deletions: 0,
-            });
-        } else if s.contains(Status::INDEX_RENAMED) {
-            entries.push(FileEntry {
-                path: path.clone(),
-                status: FileStatus::Staged(ChangeKind::Renamed),
-                insertions: 0,
-                deletions: 0,
-            });
-        }
-
-        // Unstaged changes (workdir vs index)
-        if s.intersects(Status::WT_MODIFIED | Status::WT_TYPECHANGE) {
-            entries.push(FileEntry {
-                path: path.clone(),
-                status: FileStatus::Unstaged(ChangeKind::Modified),
-                insertions: 0,
-                deletions: 0,
-            });
-        } else if s.contains(Status::WT_DELETED) {
-            entries.push(FileEntry {
-                path: path.clone(),
-                status: FileStatus::Unstaged(ChangeKind::Deleted),
-                insertions: 0,
-                deletions: 0,
-            });
-        } else if s.contains(Status::WT_RENAMED) {
-            entries.push(FileEntry {
-                path: path.clone(),
-                status: FileStatus::Unstaged(ChangeKind::Renamed),
-                insertions: 0,
-                deletions: 0,
-            });
-        } else if s.contains(Status::WT_NEW) {
-            entries.push(FileEntry {
-                path: path.clone(),
-                status: FileStatus::Untracked,
-                insertions: 0,
-                deletions: 0,
-            });
-        }
-    }
-
+    let head = match repo.head() {
+        Ok(head) => Some(head.peel_to_tree()?),
+        // Before the first commit
+        Err(e) if matches!(e.code(), ErrorCode::UnbornBranch | ErrorCode::NotFound) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let unstaged = repo.diff_index_to_workdir(None, Some(&mut diff_options()))?;
+    let staged = repo.diff_tree_to_index(head.as_ref(), None, Some(&mut diff_options()))?;
+    let mut entries = changed_files(unstaged, FileStatus::Unstaged)?;
+    entries.extend(changed_files(staged, FileStatus::Staged)?);
     entries.sort_by(|a, b| {
         a.status
             .sort_key()
             .cmp(&b.status.sort_key())
             .then(a.path.cmp(&b.path))
     });
-
-    // Compute per-file diff stats
-    let staged_stats = diff_stats_index_to_head(repo);
-    let unstaged_stats = diff_stats_workdir_to_index(repo);
-
-    for entry in &mut entries {
-        let stats_map = match &entry.status {
-            FileStatus::Staged(_) => &staged_stats,
-            FileStatus::Unstaged(_) | FileStatus::Untracked => &unstaged_stats,
-            FileStatus::Conflict | FileStatus::Committed(_) => &unstaged_stats,
-        };
-        if let Some((ins, del)) = stats_map.get(entry.path.as_str()) {
-            entry.insertions = *ins;
-            entry.deletions = *del;
-        }
-    }
-
+    // A conflict is in both diffs
+    entries.dedup_by(|a, b| a.path == b.path && a.status == b.status);
     Ok(entries)
 }
 
@@ -194,68 +111,59 @@ pub fn get_file_statuses(repo: &Repository) -> Result<Vec<FileEntry>> {
 pub fn get_commit_files(repo: &Repository, commit: Oid) -> Result<Vec<FileEntry>> {
     let commit = repo.find_commit(commit)?;
     let parent = commit.parent(0).ok().map(|p| p.tree()).transpose()?;
-    let diff = repo.diff_tree_to_tree(parent.as_ref(), Some(&commit.tree()?), None)?;
-    let mut stats = HashMap::new();
-    collect_diff_stats(&diff, &mut stats);
-    let files = diff.deltas().filter_map(|delta| {
-        let path = delta.new_file().path().or(delta.old_file().path())?;
-        let path = path.to_string_lossy().into_owned();
-        let (insertions, deletions) = stats.get(&path).copied().unwrap_or_default();
-        let kind = match delta.status() {
-            Delta::Added => ChangeKind::Added,
-            Delta::Deleted => ChangeKind::Deleted,
-            _ => ChangeKind::Modified,
+    let tree = commit.tree()?;
+    let diff = repo.diff_tree_to_tree(parent.as_ref(), Some(&tree), Some(&mut diff_options()))?;
+    changed_files(diff, FileStatus::Committed)
+}
+
+fn diff_options() -> DiffOptions {
+    let mut options = DiffOptions::new();
+    options
+        .include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .include_typechange(true);
+    options
+}
+
+fn changed_files(mut diff: Diff, status: fn(ChangeKind) -> FileStatus) -> Result<Vec<FileEntry>> {
+    let count = |kinds: &[Delta]| {
+        diff.deltas()
+            .filter(|d| kinds.contains(&d.status()))
+            .count()
+    };
+    let pairs = count(&[Delta::Deleted]) * count(&[Delta::Added, Delta::Untracked]);
+    if pairs <= MAX_RENAME_PAIRS {
+        let mut find = DiffFindOptions::new();
+        diff.find_similar(Some(find.renames(true).for_untracked(true)))?;
+    }
+    let path = |file: DiffFile| Some(String::from_utf8_lossy(file.path_bytes()?).into_owned());
+    let mut entries = Vec::new();
+    for (i, delta) in diff.deltas().enumerate() {
+        let old_path = path(delta.old_file());
+        let Some(path) = path(delta.new_file()).or(old_path.clone()) else {
+            continue;
         };
-        Some(FileEntry {
+        // Not of new files that git doesn't know: there can be very many to read
+        let is_known = delta.status() != Delta::Untracked;
+        let patch = is_known.then(|| Patch::from_diff(&diff, i).ok().flatten());
+        let lines = patch.flatten().and_then(|p| p.line_stats().ok());
+        let (_, insertions, deletions) = lines.unwrap_or_default();
+        entries.push(FileEntry {
             path,
-            status: FileStatus::Committed(kind),
+            old_path: old_path.filter(|_| delta.status() == Delta::Renamed),
+            status: match delta.status() {
+                Delta::Conflicted => FileStatus::Conflict,
+                Delta::Untracked => FileStatus::Untracked,
+                Delta::Added => status(ChangeKind::Added),
+                Delta::Deleted => status(ChangeKind::Deleted),
+                Delta::Renamed => status(ChangeKind::Renamed),
+                _ => status(ChangeKind::Modified),
+            },
             insertions,
             deletions,
-        })
-    });
-    Ok(files.collect())
-}
-
-fn diff_stats_index_to_head(repo: &Repository) -> HashMap<String, (usize, usize)> {
-    let mut map = HashMap::new();
-    let head_tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
-    let mut opts = DiffOptions::new();
-    let diff = repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut opts));
-    if let Ok(diff) = diff {
-        collect_diff_stats(&diff, &mut map);
+        });
     }
-    map
-}
-
-fn diff_stats_workdir_to_index(repo: &Repository) -> HashMap<String, (usize, usize)> {
-    let mut map = HashMap::new();
-    let mut opts = DiffOptions::new();
-    let diff = repo.diff_index_to_workdir(None, Some(&mut opts));
-    if let Ok(diff) = diff {
-        collect_diff_stats(&diff, &mut map);
-    }
-    map
-}
-
-fn collect_diff_stats(diff: &git2::Diff, map: &mut HashMap<String, (usize, usize)>) {
-    let num_deltas = diff.deltas().len();
-    for i in 0..num_deltas {
-        if let Ok(Some(patch)) = git2::Patch::from_diff(diff, i) {
-            let path = patch
-                .delta()
-                .new_file()
-                .path()
-                .or_else(|| patch.delta().old_file().path())
-                .and_then(|p| p.to_str())
-                .unwrap_or("")
-                .to_string();
-            if path.is_empty() {
-                continue;
-            }
-            let (_, ins, del) = patch.line_stats().unwrap_or((0, 0, 0));
-            map.insert(path, (ins, del));
-        }
-    }
+    Ok(entries)
 }
 
 #[cfg(test)]
@@ -441,6 +349,7 @@ mod tests {
         let (old, new) = crate::git::diff::get_diff_content(
             &tr.repo,
             "hello.txt",
+            None,
             crate::git::DiffSource::WorkingTree,
         )
         .unwrap();
@@ -453,6 +362,43 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].status, FileStatus::Staged(ChangeKind::Modified));
     }
+
+    #[test]
+    fn test_renamed_files_are_compared_with_their_old_version() {
+        let tr = TestRepo::with_initial_commit();
+        let text: String = (0..20).map(|i| format!("line {i}\n")).collect();
+        tr.add_and_commit("old.rs", &text, "add");
+        let moved = |status| {
+            let entries = get_file_statuses(&tr.repo).unwrap();
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            let e = &entries[0];
+            assert_eq!((e.path.as_str(), &e.status), ("src/new.rs", &status));
+            assert_eq!(e.old_path.as_deref(), Some("old.rs"));
+            assert_eq!((e.insertions, e.deletions), (1, 1));
+        };
+
+        // Agents often move a file without telling git
+        std::fs::remove_file(tr.workdir().join("old.rs")).unwrap();
+        tr.write_file("src/new.rs", &text.replace("line 7", "changed"));
+        moved(FileStatus::Unstaged(ChangeKind::Renamed));
+        tr.stage_all();
+        moved(FileStatus::Staged(ChangeKind::Renamed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_file_names_in_other_encodings_are_not_blank() {
+        use std::os::unix::ffi::OsStrExt;
+        let tr = TestRepo::with_initial_commit();
+        let name = std::ffi::OsStr::from_bytes(b"f\xf6r.txt");
+        std::fs::write(tr.workdir().join(name), "x\n").unwrap();
+        let entries = get_file_statuses(&tr.repo).unwrap();
+        assert_eq!(entries[0].path, "f\u{fffd}r.txt");
+        let source = crate::git::DiffSource::WorkingTree;
+        let diff = crate::git::diff::get_diff_content(&tr.repo, &entries[0].path, None, source);
+        assert!(diff.is_err(), "an error, not an empty file");
+    }
+
     #[test]
     fn test_get_commit_files() {
         let tr = TestRepo::with_initial_commit();

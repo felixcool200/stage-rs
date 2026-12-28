@@ -11,7 +11,7 @@ stage-rs is made for watching an AI agent work: the agent stages, commits, and r
 - **Review comments** on any lines of a diff, turned into a prompt with file, line numbers, and the quoted code
 - **Agents can ask for a review** — they open stage-rs next to themselves and get your comments back, without copying
 - **Prompt history** — every prompt is saved, so you can mark what worked and look back at it
-- **Side-by-side diff view** with syntax highlighting, for staged, unstaged, and untracked files
+- **Side-by-side diff view** with syntax highlighting, for staged, unstaged, and untracked files. Renamed files are compared with their old version
 - **Auto-refresh** every 2 seconds — the selection follows the file you're looking at as it moves between sections
 - **Review commits** — open one from the git log to read and comment on it like any other change
 - **Go to definition** (`d`) and **references** (`r`) in Rust, Python, and C/C++. Comment on what you find there, and go back with `Esc`
@@ -71,7 +71,7 @@ In the file list, `↑`/`↓` chooses a file and `Enter`, `→`, or `n` goes to 
 
 ### Copying
 
-Text is copied with `wl-copy`, `xclip`, or `xsel`. If none of them works, such as over SSH, it goes through the terminal to the computer you sit at, and the message says so. The terminal has to allow this (OSC 52): kitty and herdr do, and tmux does with `set -g set-clipboard on`. stage-rs can't tell if the terminal refuses.
+Text is copied with `wl-copy`, `xclip`, or `xsel`. Over SSH, or if none of them works, it goes through the terminal to the computer you sit at, and the message says so. The terminal has to allow this (OSC 52): kitty and herdr do, and tmux does with `set -g set-clipboard on`. stage-rs can't tell if the terminal refuses.
 
 ### Looking things up
 
@@ -108,7 +108,7 @@ It tells the agent to open stage-rs in a split when it has changed code (herdr, 
 
 | Key | Action |
 |-----|--------|
-| `Space` `B` | Blame, in a diff |
+| `Space` `B` | Blame, in a diff. `staged` marks lines that are staged but not committed |
 | `Space` `l` | Git log: `Enter` shows the files of a commit, `q` in the file list goes back to your changes |
 | `Space` `T` | Next theme |
 

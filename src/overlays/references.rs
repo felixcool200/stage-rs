@@ -3,7 +3,7 @@ use crate::keymap::{self, InputContext};
 use crate::review::short_path;
 use crate::syntax::{file_extension, Highlighter};
 use crate::theme::Theme;
-use crate::ui::{centered_rect, render_list};
+use crate::ui::{centered_rect, render_list, visible_columns};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -155,6 +155,7 @@ fn render_code(
         .skip(first)
         .take(height)
         .map(|(i, text)| {
+            let text = visible_columns(text, 0, area.width);
             let bg = if i + 1 == reference.line {
                 theme.selection_bg
             } else {
@@ -190,7 +191,7 @@ mod tests {
     #[test]
     fn test_shows_the_scope_and_the_code_around_the_use() {
         let theme = Theme::default_theme();
-        let highlighter = Highlighter::new(&theme.syntax_theme);
+        let highlighter = Highlighter::new();
         let entry = |line, scope: &str| Reference {
             path: "a.rs".into(),
             line,

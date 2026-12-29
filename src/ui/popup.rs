@@ -34,7 +34,7 @@ pub fn render(app: &App, frame: &mut Frame) {
             crate::overlays::references::render(state, &app.highlighter, theme, frame);
         }
         Overlay::Hover(state) => {
-            crate::overlays::hover::render(state, row, theme, frame);
+            crate::overlays::hover::render(state, row, &app.highlighter, theme, frame);
         }
         Overlay::Search(query) => {
             crate::overlays::search_prompt::render(query, theme, frame);

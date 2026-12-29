@@ -1,47 +1,53 @@
 use crate::keymap::{self, InputContext};
+use crate::markdown::{self, TextLine};
+use crate::syntax::Highlighter;
 use crate::theme::Theme;
 use crate::ui::rect_away_from;
 use ratatui::layout::Size;
 use ratatui::style::Style;
+use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
 /// What a language server tells about a name: its type and documentation.
 pub struct HoverState {
     name: String,
-    text: String,
+    lines: Vec<TextLine>,
     /// The first row that is shown
     pub scroll: usize,
 }
 
 impl HoverState {
-    pub fn new(name: String, text: &str) -> Self {
-        let text = text.replace('\t', "    ");
-        let mut lines: Vec<&str> = text.trim().lines().map(str::trim_end).collect();
-        // rust-analyzer puts several empty lines between the parts
-        lines.dedup_by(|a, b| a.is_empty() && b.is_empty());
+    pub fn new(name: String, markdown: &str) -> Self {
         Self {
             name,
-            text: lines.join("\n"),
+            lines: markdown::read(markdown),
             scroll: 0,
         }
     }
 
-    fn paragraph(&self) -> Paragraph<'_> {
-        Paragraph::new(self.text.as_str()).wrap(Wrap { trim: false })
-    }
-
     /// The height of the box, and how far its text can be scrolled.
     pub fn layout(&self, screen: Size) -> (u16, usize) {
-        let rows = self.paragraph().line_count(screen.width.saturating_sub(2));
+        let lines = self.lines.iter().map(|line| Line::raw(&line.text));
+        let rows = paragraph(lines.collect()).line_count(screen.width.saturating_sub(2));
         let most = usize::from(screen.height / 2).saturating_sub(2);
         let shown = rows.min(most);
         (shown as u16 + 2, rows - shown)
     }
 }
 
+fn paragraph(lines: Vec<Line>) -> Paragraph {
+    Paragraph::new(lines).wrap(Wrap { trim: false })
+}
+
 /// Draw the text over the diff, away from the line it is about.
-pub fn render(state: &HoverState, selection_row: u16, theme: &Theme, frame: &mut Frame) {
+pub fn render(
+    state: &HoverState,
+    selection_row: u16,
+    highlighter: &Highlighter,
+    theme: &Theme,
+    frame: &mut Frame,
+) {
     let screen = frame.area();
     let (height, last_scroll) = state.layout(screen.as_size());
     let area = rect_away_from(selection_row, height, screen);
@@ -52,8 +58,14 @@ pub fn render(state: &HoverState, selection_row: u16, theme: &Theme, frame: &mut
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.cyan))
         .style(Style::default().bg(theme.bg).fg(theme.fg));
+    let lines = state.lines.iter().map(|line| {
+        let language = line.language.as_deref();
+        let colored = language.and_then(|l| highlighter.highlight_line(&line.text, l, theme.bg));
+        colored.map_or(Line::raw(&line.text), Line::from)
+    });
     let scroll = state.scroll.min(last_scroll) as u16;
-    frame.render_widget(state.paragraph().block(block).scroll((scroll, 0)), area);
+    let text = paragraph(lines.collect()).block(block).scroll((scroll, 0));
+    frame.render_widget(text, area);
 }
 
 #[cfg(test)]
@@ -61,6 +73,7 @@ mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+    use std::collections::HashSet;
 
     #[test]
     fn test_long_text_scrolls_to_its_end() {
@@ -71,7 +84,8 @@ mod tests {
             hover.scroll = scroll;
             let mut terminal = Terminal::new(TestBackend::new(30, 20)).unwrap();
             let theme = Theme::default_theme();
-            terminal.draw(|f| render(&hover, 2, &theme, f)).unwrap();
+            let draw = |f: &mut Frame| render(&hover, 2, &Highlighter::new(), &theme, f);
+            terminal.draw(draw).unwrap();
             let screen = terminal.backend().to_string();
             let rows = screen.lines().filter(|l| l.contains('│'));
             let rows = rows.map(|l| l.trim_matches(['"', '│']).trim().to_string());
@@ -90,5 +104,25 @@ mod tests {
             HoverState::new("x".into(), "int").layout(Size::new(30, 20)),
             (3, 0)
         );
+    }
+
+    #[test]
+    fn test_only_code_has_colors() {
+        let markdown = "```rust\nfn f() -> u32\n```\n\nfn is a word\n\n```\nfn f()\n```";
+        let hover = HoverState::new("f".into(), markdown);
+        let theme = Theme::default_theme();
+        let mut terminal = Terminal::new(TestBackend::new(30, 20)).unwrap();
+        let draw = |f: &mut Frame| render(&hover, 2, &Highlighter::new(), &theme, f);
+        terminal.draw(draw).unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = |text: &str| {
+            let text = format!("│{text}");
+            let row = |y| (0..30).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+            (0..20).find(|&y| row(y).starts_with(&text)).unwrap()
+        };
+        let colors = |y| (1..14).map(|x| buffer[(x, y)].fg).collect::<HashSet<_>>();
+        assert!(colors(row("fn f() -> u32")).len() > 2);
+        assert_eq!(colors(row("fn is a word")), HashSet::from([theme.fg]));
+        assert_eq!(colors(row("fn f()  ")), HashSet::from([theme.fg]));
     }
 }

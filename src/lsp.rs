@@ -358,7 +358,7 @@ impl<'a> Client<'a> {
                     "experimental": { "serverStatusNotification": true },
                     "textDocument": {
                         "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
-                        "hover": { "contentFormat": ["plaintext"] },
+                        "hover": { "contentFormat": ["markdown"] },
                     },
                 },
                 // rust-analyzer would build the project to look for errors, and
@@ -716,8 +716,8 @@ fn locations(result: &Value) -> Vec<Location> {
     }
 }
 
-/// Servers describe a name with a text, an object that holds one, or a list of
-/// either.
+/// Servers describe a name with a text in Markdown, an object that holds one, or
+/// a list of either. Code can also be an object with its language.
 fn hover_text(contents: &Value) -> String {
     match contents {
         Value::Array(parts) => {
@@ -725,7 +725,13 @@ fn hover_text(contents: &Value) -> String {
             parts.join("\n\n")
         }
         Value::String(text) => text.clone(),
-        other => other["value"].as_str().unwrap_or_default().to_string(),
+        other => {
+            let text = other["value"].as_str().unwrap_or_default();
+            match other["language"].as_str() {
+                Some(language) => format!("```{language}\n{text}\n```"),
+                None => text.to_string(),
+            }
+        }
     }
 }
 
@@ -998,8 +1004,13 @@ mod tests {
     #[test]
     fn test_hover_text() {
         let part = json!({ "language": "c", "value": "int f()" });
-        assert_eq!(hover_text(&json!([part, "Docs"])), "int f()\n\nDocs");
-        assert_eq!(hover_text(&part), "int f()");
+        let code = "```c\nint f()\n```";
+        assert_eq!(
+            hover_text(&json!([part, "Docs"])),
+            format!("{code}\n\nDocs")
+        );
+        let markdown = json!({ "kind": "markdown", "value": code });
+        assert_eq!(hover_text(&markdown), code);
         assert_eq!(hover_text(&Value::Null), "");
     }
 

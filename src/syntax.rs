@@ -16,7 +16,7 @@ pub struct Highlighter {
     syntax_set: SyntaxSet,
     theme: syntect::highlighting::Theme,
     /// Finding the colours is slow and every key press redraws the screen, so
-    /// they are kept per extension and line. None = no syntax for the extension.
+    /// they are kept per language and line. None = no syntax for the language.
     cache: RefCell<HashMap<String, Option<LineColors>>>,
 }
 
@@ -34,11 +34,12 @@ impl Highlighter {
 
     /// Highlight a line of code, returning styled spans.
     /// `bg` is the background color from the diff context (hunk/line highlight).
-    /// Returns None if no syntax is found for the extension.
+    /// `language` is a file extension or a name, such as "rust".
+    /// Returns None if no syntax is found for it.
     pub fn highlight_line<'a>(
         &self,
         content: &'a str,
-        extension: &str,
+        language: &str,
         bg: Color,
     ) -> Option<Vec<Span<'a>>> {
         let mut cache = self.cache.borrow_mut();
@@ -46,8 +47,8 @@ impl Highlighter {
             cache.clear();
         }
         let colors = cache
-            .entry(format!("{extension}\n{content}"))
-            .or_insert_with(|| self.line_colors(content, extension))
+            .entry(format!("{language}\n{content}"))
+            .or_insert_with(|| self.line_colors(content, language))
             .as_ref()?;
 
         let mut rest = content;
@@ -59,8 +60,8 @@ impl Highlighter {
         Some(spans.collect())
     }
 
-    fn line_colors(&self, content: &str, extension: &str) -> Option<LineColors> {
-        let syntax = self.syntax_set.find_syntax_by_extension(extension)?;
+    fn line_colors(&self, content: &str, language: &str) -> Option<LineColors> {
+        let syntax = self.syntax_set.find_syntax_by_token(language)?;
         let mut h = HighlightLines::new(syntax, &self.theme);
         let regions = h.highlight_line(content, &self.syntax_set).ok()?;
         let theme_bg = self.theme.settings.background;
@@ -124,6 +125,8 @@ mod tests {
         }
         // The same text in another language is another line
         assert_ne!(draw("py", Color::Black).unwrap(), first);
+        assert_eq!(draw("rust", Color::Black).unwrap(), first);
         assert!(draw("nope", Color::Black).is_none());
+        assert!(draw("", Color::Black).is_none());
     }
 }

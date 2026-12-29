@@ -4,6 +4,7 @@ mod event;
 mod git;
 mod keymap;
 mod lsp;
+mod markdown;
 mod overlays;
 mod review;
 mod search;

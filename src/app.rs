@@ -300,6 +300,7 @@ pub enum Message {
     GoToReference,
     Hover,
     OpenSearch,
+    SearchThisFile,
     // Read-only browsers
     OpenFilePicker,
     OpenGitLog,
@@ -468,8 +469,15 @@ impl App {
             Message::GoToReference => self.handle_go_to_reference()?,
             Message::Hover => self.handle_look_up(Lookup::Hover)?,
             Message::OpenSearch => {
-                let list = ReferencesState::search(self.project_files());
+                let list = ReferencesState::search(None, self.project_files());
                 self.overlay = Overlay::References(list);
+            }
+            Message::SearchThisFile => {
+                if let Some(ds) = &self.diff_state {
+                    let file = self.repo.workdir().join(&ds.file_path);
+                    let list = ReferencesState::search(Some(ds.file_path.clone()), vec![file]);
+                    self.overlay = Overlay::References(list);
+                }
             }
 
             // ── Read-only browsers ───────────────────────────────────────
@@ -615,7 +623,7 @@ impl App {
             }
             if let Some(mut list) = place.list {
                 list.update(self.repo.workdir());
-                if let Some(search) = &mut list.search {
+                if let Some(search) = list.search.as_mut().filter(|s| s.only.is_none()) {
                     search.files = Arc::new(self.project_files());
                 }
                 self.overlay = Overlay::References(list);
@@ -863,7 +871,7 @@ impl App {
         let Some(search) = &list.search else {
             return;
         };
-        list.title = "Search in files (searching)".into();
+        list.title = format!("{} (searching)", search.title());
         let (query, files) = (search.query.clone(), search.files.clone());
         let root = self.repo.workdir().to_path_buf();
         self.looking_up = Some(query.clone());
@@ -872,7 +880,7 @@ impl App {
             if is_old() {
                 found.clear();
             }
-            let paths = found.iter().filter_map(|at| relative(&at.file, &root));
+            let paths = found.iter().map(|at| path_in(&root, &at.file));
             let paths: Vec<String> = paths.collect();
             let files = references::read_files(paths.iter().map(String::as_str), &root);
             Found::Lines(found, files)
@@ -898,19 +906,21 @@ impl App {
             match answer {
                 Ok(Found::Definition(found)) => return self.show_definition(&name, &found),
                 Ok(Found::Uses(found)) => {
-                    self.show_references(name, &found)?;
+                    self.show_references(name, found)?;
                     // Their scopes may be there already
                     continue;
                 }
                 Ok(Found::Lines(found, files)) => {
-                    let entries = self.in_repository(&found);
+                    let entries = self.list_entries(&found);
+                    let count = match entries.len() {
+                        1 => "1 line".into(),
+                        n if n < search::MAX_FOUND => format!("{n} lines"),
+                        n => format!("{n} lines or more"),
+                    };
                     if let Overlay::References(list) = &mut self.overlay {
-                        let more = if entries.len() < search::MAX_FOUND {
-                            ""
-                        } else {
-                            " or more"
-                        };
-                        list.title = format!("Search in files ({} lines{more})", entries.len());
+                        if let Some(search) = &list.search {
+                            list.title = format!("{} ({count})", search.title());
+                        }
                         (list.entries, list.files, list.selected) = (entries, files, 0);
                     }
                 }
@@ -963,18 +973,17 @@ impl App {
         Ok(())
     }
 
-    /// The lines in this repository, in order. Libraries use each other's code
-    /// too, but that is not what is being reviewed.
-    fn in_repository(&self, found: &[Location]) -> Vec<Reference> {
+    /// What was found, in order and without duplicates.
+    fn list_entries(&self, found: &[Location]) -> Vec<Reference> {
         let changed: HashSet<&str> = self.file_entries.iter().map(|e| e.path.as_str()).collect();
-        let entries = found.iter().filter_map(|at| {
-            let path = relative(&at.file, self.repo.workdir())?;
-            Some(Reference {
+        let entries = found.iter().map(|at| {
+            let path = path_in(self.repo.workdir(), &at.file);
+            Reference {
                 changed: changed.contains(path.as_str()),
                 path,
                 line: at.line,
                 scope: at.scope.clone(),
-            })
+            }
         });
         let mut entries: Vec<Reference> = entries.collect();
         entries.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
@@ -982,9 +991,12 @@ impl App {
         entries
     }
 
-    fn show_references(&mut self, name: String, found: &[Location]) -> Result<()> {
-        let entries = self.in_repository(found);
+    /// List the uses in this repository. Libraries use each other's code too,
+    /// but that is not what is being reviewed.
+    fn show_references(&mut self, name: String, mut found: Vec<Location>) -> Result<()> {
         let root = self.repo.workdir().to_path_buf();
+        found.retain(|at| at.file.starts_with(&root));
+        let entries = self.list_entries(&found);
         match entries.as_slice() {
             [] => self.status_message = Some(format!("{name} is not used in this repository")),
             [only] => {
@@ -1017,9 +1029,7 @@ impl App {
     /// Go to a line of any file, and remember the way back. False if the cursor
     /// is there already.
     fn jump(&mut self, file: &Path, line: usize, list: Option<ReferencesState>) -> Result<bool> {
-        // A library's file is outside the repository, and keeps its full path
-        let path = file.strip_prefix(self.repo.workdir()).unwrap_or(file);
-        let path = path.to_string_lossy().into_owned();
+        let path = path_in(self.repo.workdir(), file);
         let at_cursor = self.diff_state.as_ref().and_then(|ds| {
             let row = ds.right_lines.get(ds.selection.cursor)?;
             Some((&ds.file_path, row.line_no?))
@@ -1748,9 +1758,11 @@ impl App {
     }
 }
 
-/// A path in the repository, or None if the file is outside.
-fn relative(file: &Path, root: &Path) -> Option<String> {
-    Some(file.strip_prefix(root).ok()?.to_string_lossy().into_owned())
+/// The path of a file as it is shown. A library's file is outside the
+/// repository, and keeps its full path.
+fn path_in(root: &Path, file: &Path) -> String {
+    let path = file.strip_prefix(root).unwrap_or(file);
+    path.to_string_lossy().into_owned()
 }
 
 /// A line of a file on disk, counted from 1.
@@ -2823,7 +2835,7 @@ mod tests {
             used("a.rs", 3),
             library,
         ];
-        app.show_references("f".into(), &found).unwrap();
+        app.show_references("f".into(), found.to_vec()).unwrap();
         let Overlay::References(list) = &app.overlay else {
             panic!("expected a list");
         };
@@ -2858,7 +2870,7 @@ mod tests {
         assert_eq!(place(&app), start);
 
         // The agent adds a line above, both here and at a use in the list
-        app.show_references("f".into(), &found).unwrap();
+        app.show_references("f".into(), found.to_vec()).unwrap();
         update_all(&mut app, &[MoveDown, GoToReference]);
         tr.write_file("a.rs", "// new\nfn f() {}\nf(0);\nf(1);\n");
         tr.write_file("other.rs", "0\n1\n  f(2);\n");
@@ -2868,7 +2880,7 @@ mod tests {
         app.update(GoToReference).unwrap();
         assert_eq!(place(&app), ("other.rs".into(), 4));
         // The use that the cursor is on leads back to the list as well
-        app.show_references("f".into(), &[used("other.rs", 4), used("a.rs", 4)])
+        app.show_references("f".into(), vec![used("other.rs", 4), used("a.rs", 4)])
             .unwrap();
         update_all(&mut app, &[MoveDown, GoToReference]);
         assert!(!is_listed(&app));
@@ -2878,9 +2890,11 @@ mod tests {
         tr.write_file("other.rs", "1\n  f(2);\n");
 
         // One use needs no list
-        app.show_references("f".into(), &found[..1]).unwrap();
+        app.show_references("f".into(), found[..1].to_vec())
+            .unwrap();
         assert_eq!(place(&app), ("other.rs".into(), 2));
-        app.show_references("f".into(), &found[3..]).unwrap();
+        app.show_references("f".into(), found[3..].to_vec())
+            .unwrap();
         let message = app.status_message.as_deref();
         assert_eq!(message, Some("f is not used in this repository"));
     }
@@ -2962,6 +2976,32 @@ mod tests {
         assert!(!app.is_looking_up() && !app.is_typing());
         assert!(app.lsp.answer(Duration::from_millis(50)).is_none());
         assert_eq!(app.active_panel, Panel::FileList);
+
+        // Only the file that is shown, which can be in a library
+        let data = tempfile::TempDir::new().unwrap();
+        let library = data.path().join("dep.rs");
+        std::fs::write(&library, "x\nmax\n").unwrap();
+        let library_path = library.to_string_lossy().into_owned();
+        for (file, line) in [(library_path, 2), ("new.rs".into(), 1)] {
+            app.open_file(file.clone()).unwrap();
+            app.update(SearchThisFile).unwrap();
+            for c in "max".chars() {
+                press(&mut app, KeyCode::Char(c));
+            }
+            wait(&mut app);
+            assert!(listed(&app).iter().all(|(path, _)| *path == file));
+            press(&mut app, KeyCode::Enter);
+            let ds = app.diff_state.as_ref().unwrap();
+            let at = ds.right_lines[ds.selection.cursor].line_no;
+            assert_eq!((&ds.file_path, at), (&file, Some(line)));
+            // Still only this file after coming back
+            app.update(Back).unwrap();
+            press(&mut app, KeyCode::Backspace);
+            wait(&mut app);
+            let is_here = |(path, _): &(String, usize)| *path == file;
+            assert!(!listed(&app).is_empty() && listed(&app).iter().all(is_here));
+            press(&mut app, KeyCode::Esc);
+        }
     }
 
     #[test]

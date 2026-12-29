@@ -172,6 +172,12 @@ static DIFF_VIEW: &[Binding] = &[
         show_in_hint: true,
     },
     Binding {
+        keys: &[KeyBind::plain(Char('/'))],
+        label: "search",
+        message: SearchThisFile,
+        show_in_hint: false,
+    },
+    Binding {
         keys: &[KeyBind::plain(Char('y'))],
         label: "copy",
         message: CopyLines,
@@ -637,6 +643,7 @@ mod tests {
             (KeyCode::Char('d'), plain, "GoToDefinition"),
             (KeyCode::Char('r'), plain, "FindReferences"),
             (KeyCode::Char('k'), plain, "Hover"),
+            (KeyCode::Char('/'), plain, "SearchThisFile"),
             (KeyCode::Char('y'), plain, "CopyLines"),
             (KeyCode::Enter, plain, "WriteComment"),
         ];

@@ -15,7 +15,7 @@ stage-rs is made for watching an AI agent work: the agent stages, commits, and r
 - **Auto-refresh** every 2 seconds — the selection follows the file you're looking at as it moves between sections
 - **Review commits** — open one from the git log to read and comment on it like any other change
 - **Go to definition** (`d`), **references** (`r`), and **hover** (`k`) in Rust, Python, and C/C++. Comment on what you find there, and go back with `Esc`
-- **Search in all files** with `Space` `/`, in any language
+- **Search** in the file with `/`, or in all files with `Space` `/`, in any language
 - **Git blame** annotations inline with diffs
 - **Find any file** with `Space` `f`, changed or not, with the same fuzzy search as Helix
 - **Context-sensitive commands** via Space (which-key style popup)
@@ -56,7 +56,8 @@ In the file list, `↑`/`↓` chooses a file and `Enter`, `→`, or `n` goes to 
 | `Shift+←`/`→` | Scroll sideways |
 | `o` | Open `$EDITOR` at the line. When you quit it, the review is as you left it |
 | `Space` `f` | Find a file, also one without changes, to read or comment on it |
-| `Space` `/` | Search for a text in the repository's files |
+| `/` | Search for a text in this file |
+| `Space` `/` | Search for a text in all files of the repository |
 | `Space` | Menu |
 | `Space` `q`, `Ctrl+C` | Quit |
 
@@ -82,7 +83,7 @@ Press `k` to read the type and documentation of a name on the line, `d` to go to
 
 Where you arrive you can comment, or look up the next name. `Esc` takes you back, one step at a time. From a use, that is the list, so you can go through all of them.
 
-`Space` `/` finds a text in every file of the repository, new ones included, such as to see whether something exists already, or where a setting is used. The list follows what you type, as when you find a file, with the code around the selected line below it. After `Enter`, `Esc` takes you back to the list, to open the next line or change the text. Capitals only matter if you type them. It shows up to 1000 lines, and skips binary files and those over 20 MB.
+`Space` `/` finds a text in every file of the repository, new ones included, such as to see whether something exists already, or where a setting is used. The list follows what you type, as when you find a file, with the code around the selected line below it. After `Enter`, `Esc` takes you back to the list, to open the next line or change the text. Capitals only matter if you type them. It shows up to 1000 lines, and skips binary files and those over 20 MB. `/` does the same in the file you are in, also one of a library. Both search the files as they are now, so not in removed lines.
 
 The other keys use the language's own server, which has to be installed: `rust-analyzer`, `pyright-langserver`, or `clangd`. It starts when you go to a change in its language, and has to read the project before it can answer, which can take a while in a large one. It can use a lot of memory: rust-analyzer takes 900 MB for stage-rs itself. In a large C/C++ project, the list of uses can be incomplete if reading the files that mention the name takes more than a minute. It then runs until you quit stage-rs. Language servers can write their own files in the project, such as `target/` or `.clangd/`, as they do with an editor.
 

@@ -36,8 +36,16 @@ pub struct ReferencesState {
 
 pub struct Search {
     pub query: String,
-    /// All files of the project
+    /// The file to search in, or None for all files of the project
+    pub only: Option<String>,
     pub files: Arc<Vec<PathBuf>>,
+}
+
+impl Search {
+    pub fn title(&self) -> String {
+        let place = self.only.as_deref().map(short_path);
+        format!("Search in {}", place.as_deref().unwrap_or("files"))
+    }
 }
 
 impl ReferencesState {
@@ -54,13 +62,15 @@ impl ReferencesState {
         }
     }
 
-    pub fn search(files: Vec<PathBuf>) -> Self {
+    pub fn search(only: Option<String>, files: Vec<PathBuf>) -> Self {
+        let search = Search {
+            query: String::new(),
+            only,
+            files: Arc::new(files),
+        };
         Self {
-            title: "Search in files".into(),
-            search: Some(Search {
-                query: String::new(),
-                files: Arc::new(files),
-            }),
+            title: search.title(),
+            search: Some(search),
             entries: Vec::new(),
             files: HashMap::new(),
             selected: 0,

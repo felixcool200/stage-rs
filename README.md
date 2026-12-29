@@ -82,7 +82,7 @@ Press `k` to read the type and documentation of a name on the line, `d` to go to
 
 Where you arrive you can comment, or look up the next name. `Esc` takes you back, one step at a time. From a use, that is the list, so you can go through all of them.
 
-`Space` `/` finds a text in every file of the repository, new ones included, such as to see whether something exists already, or where a setting is used. The results are a list like that of the uses. Capitals only matter if you type them. It shows up to 1000 lines, and skips binary files and those over 20 MB.
+`Space` `/` finds a text in every file of the repository, new ones included, such as to see whether something exists already, or where a setting is used. The list follows what you type, as when you find a file, with the code around the selected line below it. After `Enter`, `Esc` takes you back to the list, to open the next line or change the text. Capitals only matter if you type them. It shows up to 1000 lines, and skips binary files and those over 20 MB.
 
 The other keys use the language's own server, which has to be installed: `rust-analyzer`, `pyright-langserver`, or `clangd`. It starts when you go to a change in its language, and has to read the project before it can answer, which can take a while in a large one. It can use a lot of memory: rust-analyzer takes 900 MB for stage-rs itself. In a large C/C++ project, the list of uses can be incomplete if reading the files that mention the name takes more than a minute. It then runs until you quit stage-rs. Language servers can write their own files in the project, such as `target/` or `.clangd/`, as they do with an editor.
 

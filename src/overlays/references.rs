@@ -1,5 +1,6 @@
 use crate::git;
 use crate::keymap::{self, InputContext};
+use crate::overlays::picker;
 use crate::review::short_path;
 use crate::syntax::{file_extension, Highlighter};
 use crate::theme::Theme;
@@ -10,7 +11,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, ListItem, Paragraph};
 use ratatui::Frame;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// A line that uses a name, or has the text that was searched for.
 pub struct Reference {
@@ -23,26 +25,44 @@ pub struct Reference {
 }
 
 pub struct ReferencesState {
-    /// Such as "uses of parse"
-    pub what: String,
+    pub title: String,
+    /// None if these are the uses of a name
+    pub search: Option<Search>,
     pub entries: Vec<Reference>,
     /// The lines of each file in `entries`, by path
     pub files: HashMap<String, Vec<String>>,
     pub selected: usize,
 }
 
+pub struct Search {
+    pub query: String,
+    /// All files of the project
+    pub files: Arc<Vec<PathBuf>>,
+}
+
 impl ReferencesState {
-    pub fn new(what: String, entries: Vec<Reference>, root: &Path) -> Self {
-        let mut files = HashMap::new();
-        for path in entries.iter().map(|r| &r.path) {
-            if !files.contains_key(path) {
-                files.insert(path.clone(), read_lines(&root.join(path)));
-            }
-        }
+    pub fn uses(name: &str, entries: Vec<Reference>, root: &Path) -> Self {
         Self {
-            what,
+            title: format!(
+                "{} uses of {name} (yellow: in a changed file)",
+                entries.len()
+            ),
+            search: None,
+            files: read_files(entries.iter().map(|r| r.path.as_str()), root),
             entries,
-            files,
+            selected: 0,
+        }
+    }
+
+    pub fn search(files: Vec<PathBuf>) -> Self {
+        Self {
+            title: "Search in files".into(),
+            search: Some(Search {
+                query: String::new(),
+                files: Arc::new(files),
+            }),
+            entries: Vec::new(),
+            files: HashMap::new(),
             selected: 0,
         }
     }
@@ -67,12 +87,26 @@ impl ReferencesState {
     }
 }
 
+/// The lines of files, by path.
+pub fn read_files<'a>(
+    paths: impl Iterator<Item = &'a str>,
+    root: &Path,
+) -> HashMap<String, Vec<String>> {
+    let mut files = HashMap::new();
+    for path in paths {
+        if !files.contains_key(path) {
+            files.insert(path.to_string(), read_lines(&root.join(path)));
+        }
+    }
+    files
+}
+
 fn read_lines(file: &Path) -> Vec<String> {
     let text = git::read_text(file).unwrap_or_default();
     text.lines().map(|l| l.replace('\t', "    ")).collect()
 }
 
-/// Draw the uses, and the code around the selected one.
+/// Draw the lines, and the code around the selected one.
 pub fn render(
     state: &ReferencesState,
     highlighter: &Highlighter,
@@ -118,16 +152,18 @@ pub fn render(
         })
         .collect();
 
-    let block = Block::default()
-        .title(format!(
-            " {} {} (yellow: in a changed file) ",
-            state.entries.len(),
-            state.what
-        ))
-        .title_bottom(keymap::hint_line(InputContext::References, theme))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.yellow))
-        .style(Style::default().bg(theme.bg));
+    let (block, list_area) = if let Some(search) = &state.search {
+        let area = picker::render(&state.title, &search.query, theme, frame, list_area);
+        (Block::new(), area)
+    } else {
+        let block = Block::default()
+            .title(format!(" {} ", state.title))
+            .title_bottom(keymap::hint_line(InputContext::References, theme))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(theme.yellow))
+            .style(Style::default().bg(theme.bg));
+        (block, list_area)
+    };
     render_list(items, block, state.selected, theme, frame, list_area);
 
     if let Some(reference) = state.entries.get(state.selected) {
@@ -201,7 +237,8 @@ mod tests {
         };
         let lines = (1..=50).map(|n| format!("call_{n}();")).collect();
         let mut state = ReferencesState {
-            what: "uses of f".into(),
+            title: "3 uses of f".into(),
+            search: None,
             entries: vec![entry(1, ""), entry(25, "impl A › run"), entry(50, "last")],
             files: HashMap::from([("a.rs".into(), lines)]),
             selected: 0,

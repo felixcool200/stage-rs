@@ -5,19 +5,21 @@ use crate::git::{
 use crate::keymap::InputContext;
 use crate::lsp::{self, Found, Location, Lookup, Lsp, Name, Question};
 use crate::overlays::comment_draft::{CommentDraft, DraftAction};
-use crate::overlays::file_picker::{FilePickerState, PickerAction};
+use crate::overlays::file_picker::FilePickerState;
 use crate::overlays::hover::HoverState;
+use crate::overlays::picker::{self, PickerAction};
 use crate::overlays::prompt_history::{self, PromptHistoryState};
-use crate::overlays::references::{Reference, ReferencesState};
-use crate::overlays::search_prompt;
+use crate::overlays::references::{self, Reference, ReferencesState};
 use crate::review::{self, Comment, SavedPrompt, Store};
 use crate::search;
 use crate::syntax::Highlighter;
 use crate::theme::Theme;
 use color_eyre::{eyre::ensure, Result};
 use ratatui::layout::Size;
+use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Files larger than this (1 MB) require explicit confirmation to diff.
@@ -95,7 +97,9 @@ struct Place {
     /// The file as it was, to find the line again if the agent changes it. None
     /// if no file was shown
     diff: Option<DiffState>,
-    /// The list that a use was chosen from, to go on with the next one
+    /// A search can begin in the file list
+    panel: Panel,
+    /// The list that a line was chosen from, to go on with the next one
     list: Option<ReferencesState>,
 }
 
@@ -253,11 +257,10 @@ pub enum Overlay {
         selected: usize,
     },
     PromptHistory(PromptHistoryState),
+    /// The uses of a name, or the lines with what is typed
     References(ReferencesState),
     Hover(HoverState),
     FilePicker(FilePickerState),
-    /// The text to search for, while it is typed
-    Search(String),
 }
 
 impl Overlay {
@@ -464,7 +467,10 @@ impl App {
             Message::FindReferences => self.handle_look_up(Lookup::References)?,
             Message::GoToReference => self.handle_go_to_reference()?,
             Message::Hover => self.handle_look_up(Lookup::Hover)?,
-            Message::OpenSearch => self.overlay = Overlay::Search(String::new()),
+            Message::OpenSearch => {
+                let list = ReferencesState::search(self.project_files());
+                self.overlay = Overlay::References(list);
+            }
 
             // ── Read-only browsers ───────────────────────────────────────
             Message::OpenFilePicker => self.handle_open_file_picker(),
@@ -603,10 +609,15 @@ impl App {
                 self.opened_file = None;
                 self.selected_index = entry.unwrap_or(self.selected_index);
                 self.load_selected_diff()?;
+            }
+            if place.panel == Panel::FileList || self.diff_state.is_none() {
                 self.active_panel = Panel::FileList;
             }
             if let Some(mut list) = place.list {
                 list.update(self.repo.workdir());
+                if let Some(search) = &mut list.search {
+                    search.files = Arc::new(self.project_files());
+                }
                 self.overlay = Overlay::References(list);
             }
         } else {
@@ -844,14 +855,32 @@ impl App {
         self.check_lookup(Duration::from_millis(200))
     }
 
-    /// Search for a text in the files as they are now.
-    fn search(&mut self, text: String) -> Result<()> {
-        self.status_message = Some(format!("Searching for “{text}”"));
-        let (files, query) = (self.project_files(), text.clone());
-        self.lsp
-            .run(move || Found::Lines(search::find(&files, &query)));
-        self.looking_up = Some(text);
-        self.check_lookup(Duration::from_millis(200))
+    /// Search for what is typed, in the files as they are now.
+    fn search(&mut self) {
+        let Overlay::References(list) = &mut self.overlay else {
+            return;
+        };
+        let Some(search) = &list.search else {
+            return;
+        };
+        list.title = "Search in files (searching)".into();
+        let (query, files) = (search.query.clone(), search.files.clone());
+        let root = self.repo.workdir().to_path_buf();
+        self.looking_up = Some(query.clone());
+        self.lsp.run(move |is_old| {
+            let mut found = search::find(&files, &query, is_old);
+            if is_old() {
+                found.clear();
+            }
+            let paths = found.iter().filter_map(|at| relative(&at.file, &root));
+            let paths: Vec<String> = paths.collect();
+            let files = references::read_files(paths.iter().map(String::as_str), &root);
+            Found::Lines(found, files)
+        });
+    }
+
+    pub fn is_looking_up(&self) -> bool {
+        self.looking_up.is_some()
     }
 
     /// Show what was looked up, if it is found in time.
@@ -868,14 +897,22 @@ impl App {
             self.status_message = None;
             match answer {
                 Ok(Found::Definition(found)) => return self.show_definition(&name, &found),
-                Ok(Found::Uses(found)) => self.show_lines(format!("uses of {name}"), &found)?,
-                Ok(Found::Lines(found)) => {
-                    let more = if found.len() < search::MAX_FOUND {
-                        ""
-                    } else {
-                        "or more "
-                    };
-                    self.show_lines(format!("{more}lines with “{name}”"), &found)?;
+                Ok(Found::Uses(found)) => {
+                    self.show_references(name, &found)?;
+                    // Their scopes may be there already
+                    continue;
+                }
+                Ok(Found::Lines(found, files)) => {
+                    let entries = self.in_repository(&found);
+                    if let Overlay::References(list) = &mut self.overlay {
+                        let more = if entries.len() < search::MAX_FOUND {
+                            ""
+                        } else {
+                            " or more"
+                        };
+                        list.title = format!("Search in files ({} lines{more})", entries.len());
+                        (list.entries, list.files, list.selected) = (entries, files, 0);
+                    }
                 }
                 Ok(Found::Hover(text)) if text.trim().is_empty() => {
                     self.status_message = Some(format!("Nothing is known about {name}"));
@@ -887,6 +924,7 @@ impl App {
                 Ok(Found::Scopes(_)) => {}
                 Err(e) => self.status_message = Some(e),
             }
+            break;
         }
         Ok(())
     }
@@ -925,39 +963,46 @@ impl App {
         Ok(())
     }
 
-    /// List the lines in this repository. Libraries use each other's code too,
-    /// but that is not what is being reviewed. `what` is such as "uses of parse".
-    fn show_lines(&mut self, what: String, found: &[Location]) -> Result<()> {
-        let root = self.repo.workdir().to_path_buf();
-        let mut entries: Vec<Reference> = found
-            .iter()
-            .filter_map(|at| {
-                let path = at.file.strip_prefix(&root).ok()?;
-                let path = path.to_string_lossy().into_owned();
-                Some(Reference {
-                    changed: self.file_entries.iter().any(|e| e.path == path),
-                    path,
-                    line: at.line,
-                    scope: at.scope.clone(),
-                })
+    /// The lines in this repository, in order. Libraries use each other's code
+    /// too, but that is not what is being reviewed.
+    fn in_repository(&self, found: &[Location]) -> Vec<Reference> {
+        let changed: HashSet<&str> = self.file_entries.iter().map(|e| e.path.as_str()).collect();
+        let entries = found.iter().filter_map(|at| {
+            let path = relative(&at.file, self.repo.workdir())?;
+            Some(Reference {
+                changed: changed.contains(path.as_str()),
+                path,
+                line: at.line,
+                scope: at.scope.clone(),
             })
-            .collect();
+        });
+        let mut entries: Vec<Reference> = entries.collect();
         entries.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
         entries.dedup_by(|a, b| a.path == b.path && a.line == b.line);
+        entries
+    }
+
+    fn show_references(&mut self, name: String, found: &[Location]) -> Result<()> {
+        let entries = self.in_repository(found);
+        let root = self.repo.workdir().to_path_buf();
         match entries.as_slice() {
-            [] => self.status_message = Some(format!("No {what} in this repository")),
+            [] => self.status_message = Some(format!("{name} is not used in this repository")),
             [only] => {
                 self.jump(&root.join(&only.path), only.line, None)?;
-                self.status_message = Some(format!("No other {what}"));
+                self.status_message = Some(format!("This is the only use of {name}"));
             }
             _ => {
-                self.overlay = Overlay::References(ReferencesState::new(what, entries, &root));
+                self.overlay = Overlay::References(ReferencesState::uses(&name, entries, &root));
             }
         }
         Ok(())
     }
 
+    /// Go to the selected line of a list, unless it is empty.
     fn handle_go_to_reference(&mut self) -> Result<()> {
+        if matches!(&self.overlay, Overlay::References(list) if list.entries.is_empty()) {
+            return Ok(());
+        }
         // While the list was open, there was no auto-refresh
         self.handle_refresh()?;
         if let Overlay::References(mut list) = std::mem::replace(&mut self.overlay, Overlay::None) {
@@ -984,6 +1029,7 @@ impl App {
             self.trail.push(Place {
                 entry: self.selected_file_entry().cloned(),
                 diff: self.diff_state.clone(),
+                panel: self.active_panel,
                 list,
             });
         }
@@ -1132,29 +1178,58 @@ impl App {
     pub fn is_typing(&self) -> bool {
         self.draft.is_some()
             || self.names.is_some()
-            || matches!(self.overlay, Overlay::FilePicker(_) | Overlay::Search(_))
+            || match &self.overlay {
+                Overlay::FilePicker(_) => true,
+                Overlay::References(list) => list.search.is_some(),
+                _ => false,
+            }
     }
 
-    /// Handle terminal input for the comment box, the file picker, the search
-    /// prompt, or the letters on names.
+    /// Handle terminal input for the comment box, the file picker, the search in
+    /// files, or the letters on names.
     pub fn handle_text_event(&mut self, event: &crossterm::event::Event) -> Result<()> {
         if self.draft.is_some() {
             self.handle_draft_event(event);
         } else if self.names.is_some() {
             self.handle_name_event(event)?;
         } else {
-            let action = match &mut self.overlay {
-                Overlay::FilePicker(state) => state.handle_event(event),
-                Overlay::Search(query) => search_prompt::handle_event(query, event),
-                _ => PickerAction::Continue,
-            };
-            if action != PickerAction::Continue {
+            self.handle_picker_event(event)?;
+        }
+        Ok(())
+    }
+
+    fn handle_picker_event(&mut self, event: &crossterm::event::Event) -> Result<()> {
+        let action = match &mut self.overlay {
+            Overlay::FilePicker(state) => state.handle_event(event),
+            Overlay::References(ReferencesState {
+                search: Some(search),
+                selected,
+                entries,
+                ..
+            }) => picker::handle_event(&mut search.query, selected, entries.len(), event),
+            _ => return Ok(()),
+        };
+        match action {
+            PickerAction::Continue => {}
+            PickerAction::Search => self.search(),
+            PickerAction::Cancel => {
                 self.overlay = Overlay::None;
+                self.looking_up = None;
+                self.lsp.cancel();
             }
-            match action {
-                PickerAction::Open(path) => self.open_file(path)?,
-                PickerAction::Search(text) => self.search(text)?,
-                PickerAction::Continue | PickerAction::Cancel => {}
+            PickerAction::Open => {
+                if let Overlay::FilePicker(state) = &self.overlay {
+                    if let Some(path) = state.selected_file().map(String::from) {
+                        self.overlay = Overlay::None;
+                        self.open_file(path)?;
+                    }
+                    return Ok(());
+                }
+                // Until then, the list is of what was typed before
+                self.check_lookup(Duration::from_millis(200))?;
+                if !self.is_looking_up() {
+                    self.handle_go_to_reference()?;
+                }
             }
         }
         Ok(())
@@ -1500,8 +1575,8 @@ impl App {
                 (&mut hover.scroll, last + 1)
             }
             Overlay::PromptHistory(list) => (&mut list.selected, list.entries.len()),
-            // Get their keys through handle_text_event
-            Overlay::FilePicker(_) | Overlay::Search(_) | Overlay::None => return None,
+            // Gets its keys through handle_text_event
+            Overlay::FilePicker(_) | Overlay::None => return None,
         })
     }
 
@@ -1671,6 +1746,11 @@ impl App {
         }
         Ok(())
     }
+}
+
+/// A path in the repository, or None if the file is outside.
+fn relative(file: &Path, root: &Path) -> Option<String> {
+    Some(file.strip_prefix(root).ok()?.to_string_lossy().into_owned())
 }
 
 /// A line of a file on disk, counted from 1.
@@ -2743,7 +2823,7 @@ mod tests {
             used("a.rs", 3),
             library,
         ];
-        app.show_lines("uses of f".into(), &found).unwrap();
+        app.show_references("f".into(), &found).unwrap();
         let Overlay::References(list) = &app.overlay else {
             panic!("expected a list");
         };
@@ -2778,7 +2858,7 @@ mod tests {
         assert_eq!(place(&app), start);
 
         // The agent adds a line above, both here and at a use in the list
-        app.show_lines("uses of f".into(), &found).unwrap();
+        app.show_references("f".into(), &found).unwrap();
         update_all(&mut app, &[MoveDown, GoToReference]);
         tr.write_file("a.rs", "// new\nfn f() {}\nf(0);\nf(1);\n");
         tr.write_file("other.rs", "0\n1\n  f(2);\n");
@@ -2788,7 +2868,7 @@ mod tests {
         app.update(GoToReference).unwrap();
         assert_eq!(place(&app), ("other.rs".into(), 4));
         // The use that the cursor is on leads back to the list as well
-        app.show_lines("uses of f".into(), &[used("other.rs", 4), used("a.rs", 4)])
+        app.show_references("f".into(), &[used("other.rs", 4), used("a.rs", 4)])
             .unwrap();
         update_all(&mut app, &[MoveDown, GoToReference]);
         assert!(!is_listed(&app));
@@ -2798,11 +2878,11 @@ mod tests {
         tr.write_file("other.rs", "1\n  f(2);\n");
 
         // One use needs no list
-        app.show_lines("uses of f".into(), &found[..1]).unwrap();
+        app.show_references("f".into(), &found[..1]).unwrap();
         assert_eq!(place(&app), ("other.rs".into(), 2));
-        app.show_lines("uses of f".into(), &found[3..]).unwrap();
+        app.show_references("f".into(), &found[3..]).unwrap();
         let message = app.status_message.as_deref();
-        assert_eq!(message, Some("No uses of f in this repository"));
+        assert_eq!(message, Some("f is not used in this repository"));
     }
 
     #[test]
@@ -2812,51 +2892,76 @@ mod tests {
         tr.add_and_commit("a.rs", "one\nmax = 1\n", "add a");
         tr.add_and_commit("b.txt", "Max [1]\n", "add b");
         let mut app = App::new(&tr.path_str()).unwrap();
-        let search = |app: &mut App, text: &str| {
-            app.update(Message::OpenSearch).unwrap();
-            assert!(app.is_typing());
-            app.handle_text_event(&Event::Paste(text.into())).unwrap();
-            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-            app.handle_text_event(&Event::Key(enter)).unwrap();
-            while app.looking_up.is_some() {
+        let press = |app: &mut App, code| {
+            let key = Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+            app.handle_text_event(&key).unwrap();
+        };
+        let wait = |app: &mut App| {
+            while app.is_looking_up() {
                 app.check_lookup(Duration::from_secs(1)).unwrap();
             }
         };
         let listed = |app: &App| -> Vec<(String, usize)> {
             let Overlay::References(list) = &app.overlay else {
-                return Vec::new();
+                panic!("the list is closed");
             };
             let entries = list.entries.iter();
             entries.map(|e| (e.path.clone(), e.line)).collect()
         };
         use Message::*;
 
-        // Nothing has changed, so there is no diff to come back to
-        search(&mut app, "max");
+        // The list follows what is typed
+        app.update(OpenSearch).unwrap();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(listed(&app), []);
+        for c in "max".chars() {
+            assert!(app.is_typing());
+            press(&mut app, KeyCode::Char(c));
+        }
+        wait(&mut app);
         let both = [("a.rs".to_string(), 2), ("b.txt".to_string(), 1)];
         assert_eq!(listed(&app), both);
-        update_all(&mut app, &[MoveDown, GoToReference]);
+
+        // Nothing has changed, so there was no diff. Back is the list, to go on
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
         assert_eq!(app.diff_state.as_ref().unwrap().file_path, "b.txt");
+        assert!(!app.is_typing());
+        // Files that the agent writes meanwhile are found too
+        tr.write_file("a.rs", "one\n");
+        tr.write_file("new.rs", "max\nmax [\n");
         app.update(Back).unwrap();
         assert_eq!(listed(&app), both);
-        app.update(CloseOverlay).unwrap();
-        assert!(app.diff_state.is_none());
-        assert_eq!(app.active_panel, Panel::FileList);
+        press(&mut app, KeyCode::Char(' '));
+        wait(&mut app);
+        assert_eq!(listed(&app), [("b.txt".into(), 1), ("new.rs".into(), 2)]);
+        press(&mut app, KeyCode::Backspace);
+        wait(&mut app);
+        assert_eq!(listed(&app).len(), 3);
 
-        // New and changed files as they are now
-        tr.write_file("a.rs", "one\n");
-        tr.write_file("new.rs", "max\nmax\n");
-        search(&mut app, "max");
-        let new = |line| ("new.rs".to_string(), line);
-        assert_eq!(listed(&app), [both[1].clone(), new(1), new(2)]);
-        app.update(CloseOverlay).unwrap();
-
-        search(&mut app, "[1");
+        // Enter doesn't open what was found for the text before
+        app.handle_text_event(&Event::Paste(" [1".into())).unwrap();
+        let (finish, is_finished) = std::sync::mpsc::channel::<()>();
+        app.lsp.run(move |_| {
+            let _ = is_finished.recv();
+            Found::Hover(String::new())
+        });
+        press(&mut app, KeyCode::Enter);
+        assert!(app.is_typing(), "the search takes long");
+        drop(finish);
+        app.search();
+        press(&mut app, KeyCode::Down);
+        wait(&mut app);
+        press(&mut app, KeyCode::Enter);
         assert_eq!(app.diff_state.as_ref().unwrap().file_path, "b.txt");
-        let message = |app: &App| app.status_message.clone().unwrap();
-        assert_eq!(message(&app), "No other lines with “[1”");
-        search(&mut app, "nowhere");
-        assert_eq!(message(&app), "No lines with “nowhere” in this repository");
+
+        // Closed before anything is found
+        update_all(&mut app, &[Back]);
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.is_looking_up() && !app.is_typing());
+        assert!(app.lsp.answer(Duration::from_millis(50)).is_none());
+        assert_eq!(app.active_panel, Panel::FileList);
     }
 
     #[test]
@@ -2865,7 +2970,7 @@ mod tests {
         tr.write_file("a.rs", "f();\n");
         let mut app = App::new(&tr.path_str()).unwrap();
         let hover = |app: &mut App, text: String| {
-            app.lsp.run(move || Found::Hover(text));
+            app.lsp.run(move |_| Found::Hover(text));
             app.looking_up = Some("f".into());
             while app.looking_up.is_some() {
                 app.check_lookup(Duration::from_secs(1)).unwrap();

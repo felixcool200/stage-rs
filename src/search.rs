@@ -11,14 +11,18 @@ const MAX_SIZE: u64 = 20 << 20;
 pub const MAX_FOUND: usize = 1000;
 
 /// The lines with `query` in them, from the first files first. As when looking
-/// for a file, capitals only matter if you type them.
-pub fn find(files: &[PathBuf], query: &str) -> Vec<Location> {
+/// for a file, capitals only matter if you type them. Stops when `is_old`, since
+/// each key that is typed starts a new search.
+pub fn find(files: &[PathBuf], query: &str, is_old: &(dyn Fn() -> bool + Sync)) -> Vec<Location> {
+    if query.trim().is_empty() {
+        return Vec::new();
+    }
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let share = files.len().div_ceil(threads).max(1);
     let mut found = std::thread::scope(|scope| {
         let shares = files.chunks(share);
         let threads: Vec<_> = shares
-            .map(|files| scope.spawn(move || find_in(files, query)))
+            .map(|files| scope.spawn(move || find_in(files, query, is_old)))
             .collect();
         let found = threads.into_iter().filter_map(|t| t.join().ok());
         found.flatten().collect::<Vec<_>>()
@@ -27,7 +31,7 @@ pub fn find(files: &[PathBuf], query: &str) -> Vec<Location> {
     found
 }
 
-fn find_in(files: &[PathBuf], query: &str) -> Vec<Location> {
+fn find_in(files: &[PathBuf], query: &str, is_old: &dyn Fn() -> bool) -> Vec<Location> {
     let any_case = !query.contains(char::is_uppercase);
     let matches = |text: &str| match any_case {
         true => text.to_lowercase().contains(query),
@@ -35,6 +39,9 @@ fn find_in(files: &[PathBuf], query: &str) -> Vec<Location> {
     };
     let mut found = Vec::new();
     for file in files {
+        if found.len() >= MAX_FOUND || is_old() {
+            break;
+        }
         let is_readable = |m: std::fs::Metadata| m.is_file() && m.len() <= MAX_SIZE;
         if !std::fs::metadata(file).is_ok_and(is_readable) {
             continue;
@@ -50,9 +57,6 @@ fn find_in(files: &[PathBuf], query: &str) -> Vec<Location> {
             line: i + 1,
             scope: String::new(),
         }));
-        if found.len() >= MAX_FOUND {
-            break;
-        }
     }
     found
 }
@@ -80,7 +84,10 @@ mod tests {
                 let name = at.file.file_name().unwrap().to_string_lossy();
                 format!("{name}:{}", at.line)
             };
-            find(files, query).into_iter().map(place).collect()
+            find(files, query, &|| false)
+                .into_iter()
+                .map(place)
+                .collect()
         };
         assert_eq!(
             lines(&files, "max"),
@@ -90,7 +97,9 @@ mod tests {
         assert_eq!(lines(&files, "größe [m"), ["b.txt:1"]);
         assert_eq!(lines(&files, "f(x)"), ["a.rs:1"], "not a pattern");
         assert!(lines(&files, "nothing").is_empty());
+        assert!(lines(&files, " ").is_empty());
         assert!(lines(&[], "max").is_empty());
+        assert!(find(&files, "max", &|| true).is_empty(), "stopped");
 
         files.push(file("many", "max\n".repeat(MAX_FOUND).as_bytes()));
         let found = lines(&files, "max");

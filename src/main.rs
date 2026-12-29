@@ -127,7 +127,9 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
         }
 
         if app.is_typing() {
-            if crossterm::event::poll(Duration::from_millis(250))? {
+            // What is found for the last key is shown as soon as it is there
+            let wait = if app.is_looking_up() { 20 } else { 250 };
+            if crossterm::event::poll(Duration::from_millis(wait))? {
                 app.handle_text_event(&crossterm::event::read()?)?;
             }
         } else if app.which_key.is_some() {

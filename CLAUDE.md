@@ -32,7 +32,7 @@ It is a **read-only** viewer of the repository. An AI agent (or the user, in ano
 The main loop in `main.rs` drives this cycle and has these input paths:
 - Normal mode: keymap resolution via `event.rs`
 - Which-key popup: single-key command selection
-- Comment box, file picker, search prompt, and the letters on names (`App::is_typing`): raw terminal events go through `App::handle_text_event`
+- Comment box, file picker, search in files, and the letters on names (`App::is_typing`): raw terminal events go through `App::handle_text_event`
 
 When an overlay is active, `event.rs` picks that overlay's `InputContext`; otherwise `App::panel_context` does. Keys still resolve through the `keymap.rs` tables. Which-key, comment, file picker, and search input skip the keymap entirely.
 
@@ -43,9 +43,9 @@ When an overlay is active, `event.rs` picks that overlay's `InputContext`; other
 - **`review.rs`** — `Comment` (line range, quoted code, text), `build_prompt`, and `Store`, which keeps unsent comments as JSON per worktree and sent prompts as Markdown files with metadata on top. A file in `waiting/` that `stage-rs wait` keeps touching shows that an agent waits; sending the review renames it to `.unread`, and `wait` then prints the last prompt. `.unread` is there until an agent has the review, so a `wait` that starts too late still gets it. `App::new` uses a dummy store in tests; set `app.store` to a temp dir when a test saves anything.
 - **`lsp.rs`** — Go to definition, references, and hover. One thread per language server, so a slow server never blocks the screen; the main loop collects the answer with `App::check_lookup`. The main loop also starts the server (`App::start_server`) when a diff in its language is entered, so that it has read the project by the first question. It doesn't start with stage-rs, since it can take a lot of memory. If it can't start, only the first question tells. `SERVERS` lists the languages. A newer question cancels the one being answered. A list of uses is answered at once, and which function each use is in (`Location::scope`) follows file by file. Servers can answer too early with too little: see `answer`, `read_mentions`, `drop_old_uses`, and `tell_changes` for what each needs. The servers can write their own files in the repository (`target/`, `.clangd/`, `.cache/`); stage-rs itself still writes nothing.
 - **`markdown.rs`** — Splits what a server tells about a name into code, which `hover.rs` colours like the diff, and plain text. It knows only the Markdown that the three servers send.
-- **`search.rs`** — Finds a text in the project's files, on all cores and in the background (`Lsp::run`). The results are shown in the list of references.
-- **`text_input.rs`** — Multi-line text editing for the comment box, and `edit_query` for one-line queries.
-- **`overlays/`** — Overlays that own their renderer, and their state where they have any: `comment_draft.rs`, `comment_list.rs`, `file_picker.rs`, `hover.rs`, `prompt_history.rs`, `references.rs`, `search_prompt.rs`. Other overlays still live inline in `app.rs` / `ui/popup.rs`.
+- **`search.rs`** — Finds a text in the project's files, on all cores and in the background (`Lsp::run`). Each key that is typed starts a new search, and stops the one before.
+- **`text_input.rs`** — Multi-line text editing for the comment box.
+- **`overlays/`** — Overlays that own their renderer, and their state where they have any: `comment_draft.rs`, `comment_list.rs`, `file_picker.rs`, `hover.rs`, `prompt_history.rs`, `references.rs`. The search in files is a list of references with a `search`, so that both have the code preview and the way back. `picker.rs` is what it shares with the file picker: the query, its keys, and the window. Other overlays still live inline in `app.rs` / `ui/popup.rs`.
 - **`keymap.rs`** — Table-driven key resolution with `InputContext` (FileList, DiffView, plus one per overlay) determining which bindings are active. Hint lines in the UI are derived from the same tables.
 - **`ui/`** — Pure rendering. Two-panel layout: file list (30 cols fixed) + side-by-side diff (50/50 split, or only the new side for new and unchanged files). Overlays render on top via `popup.rs`. `diff_view.rs` also renders blame annotations.
 - **`theme.rs`** — Color theme system (default, Dracula). `Theme` struct defines all palette colors and diff backgrounds.
@@ -80,7 +80,7 @@ Text is copied by piping it to system clipboard tools (`wl-copy`, `xclip`, or `x
 
 ## Special patterns to know
 
-- `Overlay` variants: GitLog, CommentList, PromptHistory, References, Hover, FilePicker, Search. Each has an `InputContext` in `keymap.rs`, except the last two, where one types, and a renderer in `ui/popup.rs` or `overlays/`.
+- `Overlay` variants: GitLog, CommentList, PromptHistory, References, Hover, FilePicker. Each has an `InputContext` in `keymap.rs`, except FilePicker, where one types, and a renderer in `ui/popup.rs` or `overlays/`.
 - `DiffLine.content` has tabs expanded for display. Use `source()` for text that leaves the app, and `line_no` for file line numbers; display rows are not file lines.
 - Control characters in reviewed code must never reach the terminal. `ui::render` replaces them in the finished frame, so views can draw text as it is.
 - There is no selection mode: `DiffState.selection` is always there, usually one row (the cursor). Keys by themselves act on the code at the cursor; the Space menu (`build_which_key_entries`) is for the whole review and rarer commands.

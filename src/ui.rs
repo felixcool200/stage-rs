@@ -7,10 +7,9 @@ mod status_bar;
 use crate::app::{App, DiffState};
 use crate::theme::Theme;
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState};
 use ratatui::Frame;
 
 /// Centred popup rect, sized as a percentage of the parent area.
@@ -44,19 +43,6 @@ pub(crate) fn rect_away_from(row: u16, height: u16, screen: Rect) -> Rect {
         ..screen
     }
     .intersection(screen)
-}
-
-/// Draw what is typed in a popup, with the cursor at its end.
-pub(crate) fn render_query(query: &str, theme: &Theme, frame: &mut Frame, area: Rect) {
-    let line = Line::from(vec![
-        Span::styled("/ ", Style::default().fg(theme.yellow)),
-        Span::styled(query, Style::default().fg(theme.fg)),
-    ]);
-    let cursor_x = area.x + line.width() as u16;
-    frame.render_widget(Paragraph::new(line), area);
-    if cursor_x < area.right() {
-        frame.set_cursor_position(Position::new(cursor_x, area.y));
-    }
 }
 
 /// Draw the list of a popup, scrolled to the selected row.

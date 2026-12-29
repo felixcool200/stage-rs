@@ -10,7 +10,9 @@ use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 struct Server {
@@ -155,8 +157,8 @@ pub enum Found {
     /// Some of the uses again, with the scope they are in
     Scopes(Vec<Location>),
     Hover(String),
-    /// The lines with a text, see `search.rs`
-    Lines(Vec<Location>),
+    /// The lines with a text, and all lines of the files they are in, by path
+    Lines(Vec<Location>, HashMap<String, Vec<String>>),
 }
 
 /// What was found, or why the server couldn't tell.
@@ -170,7 +172,8 @@ pub struct Lsp {
     /// Every server gets a copy of the sender
     sender: Sender<(u64, Answer)>,
     answers: Receiver<(u64, Answer)>,
-    last_id: u64,
+    /// Shared with work in the background, which stops when it is old
+    last_id: Arc<AtomicU64>,
 }
 
 impl Lsp {
@@ -181,8 +184,13 @@ impl Lsp {
             servers: HashMap::new(),
             sender,
             answers,
-            last_id: 0,
+            last_id: Arc::default(),
         }
+    }
+
+    /// Any answer that is still to come is not wanted any more.
+    pub fn cancel(&mut self) -> u64 {
+        self.last_id.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// Whether there is nothing to start for this file: its server was started
@@ -191,19 +199,22 @@ impl Lsp {
         server_for(file).is_none_or(|(server, _)| self.servers.contains_key(server.command))
     }
 
-    /// Do other slow work in the background. It counts as the last question.
-    pub fn run(&mut self, work: impl FnOnce() -> Found + Send + 'static) {
-        self.last_id += 1;
-        let (id, answers) = (self.last_id, self.sender.clone());
-        std::thread::spawn(move || answers.send((id, Ok(work()))));
+    /// Do other slow work in the background. It counts as the last question, and
+    /// is told when it is old.
+    pub fn run(&mut self, work: impl FnOnce(&(dyn Fn() -> bool + Sync)) -> Found + Send + 'static) {
+        let (id, answers) = (self.cancel(), self.sender.clone());
+        let last_id = self.last_id.clone();
+        std::thread::spawn(move || {
+            let found = work(&|| last_id.load(Ordering::Relaxed) != id);
+            answers.send((id, Ok(found)))
+        });
     }
 
     pub fn ask(&mut self, question: Question) {
         let Some((server, _)) = server_for(&question.file) else {
             return;
         };
-        self.last_id += 1;
-        let mut question = (self.last_id, question);
+        let mut question = (self.cancel(), question);
         if let Some(running) = self.servers.get(server.command) {
             match running.send(question) {
                 Ok(()) => return,
@@ -231,7 +242,7 @@ impl Lsp {
     pub fn answer(&self, wait: Duration) -> Option<Answer> {
         loop {
             let (id, answer) = self.answers.recv_timeout(wait).ok()?;
-            if id == self.last_id {
+            if id == self.last_id.load(Ordering::Relaxed) {
                 return Some(answer);
             }
         }

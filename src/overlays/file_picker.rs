@@ -1,12 +1,11 @@
-use crate::text_input::edit_query;
+use crate::overlays::picker::{self, PickerAction};
 use crate::theme::Theme;
-use crate::ui::{centered_rect, render_list, render_query};
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use crate::ui::{centered_rect, render_list};
+use crossterm::event::Event;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
-use ratatui::layout::{Constraint, Layout};
 use ratatui::style::Style;
-use ratatui::widgets::{Block, Borders, Clear, ListItem};
+use ratatui::widgets::{Block, Clear, ListItem};
 use ratatui::Frame;
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -21,14 +20,6 @@ pub struct FilePickerState {
     /// Indexes into `files`, the best match first
     matches: Vec<usize>,
     selected: usize,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum PickerAction {
-    Continue,
-    Open(String),
-    Search(String),
-    Cancel,
 }
 
 impl FilePickerState {
@@ -69,53 +60,29 @@ impl FilePickerState {
     }
 
     pub fn handle_event(&mut self, event: &Event) -> PickerAction {
-        if edit_query(&mut self.query, event) {
+        let count = self.matches.len();
+        let action = picker::handle_event(&mut self.query, &mut self.selected, count, event);
+        if action == PickerAction::Search {
             self.search();
-            return PickerAction::Continue;
         }
-        let key = match event {
-            Event::Key(key) if key.kind == KeyEventKind::Press => key,
-            _ => return PickerAction::Continue,
-        };
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Esc => return PickerAction::Cancel,
-            KeyCode::Char('c') if ctrl => return PickerAction::Cancel,
-            KeyCode::Enter => {
-                if let Some(&i) = self.matches.get(self.selected) {
-                    return PickerAction::Open(self.files[i].clone());
-                }
-            }
-            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
-            KeyCode::Down => {
-                let last = self.matches.len().saturating_sub(1);
-                self.selected = (self.selected + 1).min(last);
-            }
-            _ => {}
-        }
-        PickerAction::Continue
+        action
+    }
+
+    pub fn selected_file(&self) -> Option<&str> {
+        let &i = self.matches.get(self.selected)?;
+        Some(&self.files[i])
     }
 }
 
 pub fn render(state: &FilePickerState, theme: &Theme, frame: &mut Frame) {
-    let area = centered_rect(80, 70, frame.area());
+    let area = centered_rect(90, 80, frame.area());
     frame.render_widget(Clear, area);
-    let block = Block::default()
-        .title(format!(
-            " Find file ({} of {}) ",
-            state.matches.len(),
-            state.files.len()
-        ))
-        .title_bottom(" Type to filter  ↑/↓:navigate  Enter:open  Esc:close ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.cyan))
-        .style(Style::default().bg(theme.bg));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let [query_area, list_area] =
-        Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(inner);
-
-    render_query(&state.query, theme, frame, query_area);
+    let title = format!(
+        "Find file ({} of {})",
+        state.matches.len(),
+        state.files.len()
+    );
+    let list_area = picker::render(&title, &state.query, theme, frame, area);
 
     // Only build the rows on screen: a repository can have very many files
     let height = list_area.height as usize;
@@ -140,7 +107,7 @@ pub fn render(state: &FilePickerState, theme: &Theme, frame: &mut Frame) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::KeyEvent;
+    use crossterm::event::{KeyCode, KeyEvent};
 
     #[test]
     fn test_changed_files_come_first_and_once() {
@@ -181,28 +148,25 @@ mod tests {
     fn test_typing_narrows_the_list_and_enter_opens() {
         let files = ["docs/App.md", "src/app.rs", "src/ui.rs"].map(String::from);
         let mut picker = FilePickerState::new(vec![], files.to_vec());
-        let mut press = |code| picker.handle_event(&Event::Key(KeyEvent::from(code)));
+        let press = |picker: &mut FilePickerState, code| {
+            picker.handle_event(&Event::Key(KeyEvent::from(code)))
+        };
 
-        press(KeyCode::Down);
-        press(KeyCode::Down);
+        press(&mut picker, KeyCode::Down);
+        press(&mut picker, KeyCode::Down);
         for ch in "app rs".chars() {
-            assert_eq!(press(KeyCode::Char(ch)), PickerAction::Continue);
+            let action = press(&mut picker, KeyCode::Char(ch));
+            assert_eq!(action, PickerAction::Search);
         }
-        press(KeyCode::Down);
-        assert_eq!(
-            press(KeyCode::Enter),
-            PickerAction::Open("src/app.rs".into())
-        );
-        press(KeyCode::Char('z'));
-        assert_eq!(press(KeyCode::Enter), PickerAction::Continue, "no match");
-        assert_eq!(press(KeyCode::Esc), PickerAction::Cancel);
+        press(&mut picker, KeyCode::Down);
+        assert_eq!(press(&mut picker, KeyCode::Enter), PickerAction::Open);
+        assert_eq!(picker.selected_file(), Some("src/app.rs"));
+        press(&mut picker, KeyCode::Char('z'));
+        assert_eq!(picker.selected_file(), None);
+        assert_eq!(press(&mut picker, KeyCode::Esc), PickerAction::Cancel);
 
         let mut picker = FilePickerState::new(vec![], files.to_vec());
         picker.handle_event(&Event::Paste("src/ui.rs\n".into()));
-        let enter = Event::Key(KeyEvent::from(KeyCode::Enter));
-        assert_eq!(
-            picker.handle_event(&enter),
-            PickerAction::Open("src/ui.rs".into())
-        );
+        assert_eq!(picker.selected_file(), Some("src/ui.rs"));
     }
 }

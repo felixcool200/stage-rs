@@ -1,5 +1,3 @@
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
-
 pub struct TextInput {
     pub lines: Vec<String>,
     pub cursor_row: usize,
@@ -100,29 +98,6 @@ impl std::fmt::Display for TextInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.lines.join("\n"))
     }
-}
-
-/// Type, paste, or delete at the end of a query. False if the event is
-/// something else.
-pub fn edit_query(query: &mut String, event: &Event) -> bool {
-    match event {
-        // Not the line break after a copied path
-        Event::Paste(text) => query.extend(text.chars().filter(|c| !c.is_control())),
-        Event::Key(key) if key.kind == KeyEventKind::Press => {
-            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-            let alt = key.modifiers.contains(KeyModifiers::ALT);
-            match key.code {
-                KeyCode::Backspace => {
-                    query.pop();
-                }
-                // AltGr characters arrive as Ctrl+Alt on some terminals
-                KeyCode::Char(ch) if ctrl == alt => query.push(ch),
-                _ => return false,
-            }
-        }
-        _ => return false,
-    }
-    true
 }
 
 pub fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {

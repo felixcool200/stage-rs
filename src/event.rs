@@ -43,7 +43,7 @@ pub fn poll_event(app: &App) -> Result<Option<Message>> {
             Overlay::References(_) => InputContext::References,
             Overlay::Hover(_) => InputContext::Hover,
             // Reads raw input, see App::handle_text_event
-            Overlay::FilePicker(_) | Overlay::Search(_) => return Ok(None),
+            Overlay::FilePicker(_) => return Ok(None),
             Overlay::None => unreachable!(),
         };
         return Ok(keymap::resolve(ctx, key));

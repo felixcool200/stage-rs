@@ -49,13 +49,13 @@ In the file list, `↑`/`↓` chooses a file and `Enter`, `→`, or `n` goes to 
 | `y` | Copy the line, or the selected lines, with the file and line numbers, such as to ask a colleague |
 | `d` | Go to a definition, also in a library |
 | `r` | List the uses of a name in the repository |
-| `k` | Show the type and documentation of a name |
+| `k`, `Space` `k` | Show the type and documentation of a name |
 | `n`/`N` | Next or previous change, on through the other files |
 | `Esc`/`q` | One step back: drop the selection, return from a definition or a use, go to the file list. In the file list, leave a commit |
 | `←` | Straight to the file list |
 | `Shift+←`/`→` | Scroll sideways |
 | `o` | Open `$EDITOR` at the line. When you quit it, the review is as you left it |
-| `/` | Find a file, also one without changes, to read or comment on it |
+| `/`, `Space` `f` | Find a file, also one without changes, to read or comment on it |
 | `Space` `/` | Search for a text in the repository's files |
 | `Space` | Menu |
 | `Space` `q`, `Ctrl+C` | Quit |

@@ -400,10 +400,12 @@ impl App {
     pub fn build_which_key_entries(&self) -> Vec<WhichKeyEntry> {
         use Message::*;
         let in_diff = self.active_panel == Panel::DiffView;
-        in_diff
-            .then_some(('B', "blame", ToggleBlame))
+        // Hover and "find file" have keys of their own, but are here in Helix
+        [('k', "hover", Hover), ('B', "blame", ToggleBlame)]
             .into_iter()
+            .filter(|_| in_diff)
             .chain([
+                ('f', "find file", OpenFilePicker),
                 ('/', "search in files", OpenSearch),
                 ('s', "send review", CopyReviewPrompt),
                 ('c', "review comments", OpenCommentList),

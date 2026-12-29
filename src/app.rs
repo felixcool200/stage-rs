@@ -403,7 +403,7 @@ impl App {
     pub fn build_which_key_entries(&self) -> Vec<WhichKeyEntry> {
         use Message::*;
         let in_diff = self.active_panel == Panel::DiffView;
-        // Hover and "find file" have keys of their own, but are here in Helix
+        // Hover has a key of its own, but is here in Helix
         [('k', "hover", Hover), ('B', "blame", ToggleBlame)]
             .into_iter()
             .filter(|_| in_diff)

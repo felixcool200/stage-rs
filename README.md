@@ -17,7 +17,7 @@ stage-rs is made for watching an AI agent work: the agent stages, commits, and r
 - **Go to definition** (`d`), **references** (`r`), and **hover** (`k`) in Rust, Python, and C/C++. Comment on what you find there, and go back with `Esc`
 - **Search in all files** with `Space` `/`, in any language
 - **Git blame** annotations inline with diffs
-- **Find any file** with `/`, changed or not, with the same fuzzy search as Helix
+- **Find any file** with `Space` `f`, changed or not, with the same fuzzy search as Helix
 - **Context-sensitive commands** via Space (which-key style popup)
 
 ## Install
@@ -55,7 +55,7 @@ In the file list, `↑`/`↓` chooses a file and `Enter`, `→`, or `n` goes to 
 | `←` | Straight to the file list |
 | `Shift+←`/`→` | Scroll sideways |
 | `o` | Open `$EDITOR` at the line. When you quit it, the review is as you left it |
-| `/`, `Space` `f` | Find a file, also one without changes, to read or comment on it |
+| `Space` `f` | Find a file, also one without changes, to read or comment on it |
 | `Space` `/` | Search for a text in the repository's files |
 | `Space` | Menu |
 | `Space` `q`, `Ctrl+C` | Quit |

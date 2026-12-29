@@ -131,12 +131,6 @@ static FILE_LIST: &[Binding] = &[
         show_in_hint: true,
     },
     Binding {
-        keys: &[KeyBind::plain(Char('/'))],
-        label: "find file",
-        message: OpenFilePicker,
-        show_in_hint: true,
-    },
-    Binding {
         keys: &[KeyBind::plain(Char(' '))],
         label: "commands",
         message: OpenWhichKey,
@@ -265,12 +259,6 @@ static DIFF_VIEW: &[Binding] = &[
         keys: &[KeyBind::plain(Left)],
         label: "files",
         message: SwitchPanel,
-        show_in_hint: false,
-    },
-    Binding {
-        keys: &[KeyBind::plain(Char('/'))],
-        label: "find file",
-        message: OpenFilePicker,
         show_in_hint: false,
     },
 ];
@@ -623,16 +611,6 @@ mod tests {
             resolve(InputContext::FileList, key(KeyCode::Right)),
             Some(Message::SwitchPanel)
         ));
-    }
-
-    #[test]
-    fn test_slash_finds_a_file() {
-        for ctx in [InputContext::FileList, InputContext::DiffView] {
-            assert!(matches!(
-                resolve(ctx, key(KeyCode::Char('/'))),
-                Some(Message::OpenFilePicker)
-            ));
-        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
-//! Go to definition and references, answered by the language's own server. This
-//! is the small part of the Language Server Protocol that takes; stage-rs never
-//! edits, so it needs little else.
+//! Definitions, references, and descriptions of names, from the language's own
+//! server. This is the small part of the Language Server Protocol that takes;
+//! stage-rs never edits, so it needs little else.
 
 use crate::git;
 use color_eyre::eyre::{bail, eyre, Result, WrapErr};
@@ -122,6 +122,8 @@ pub fn names(file: &Path, line: &str) -> Vec<Name> {
 pub enum Lookup {
     Definition,
     References,
+    /// Its type and documentation
+    Hover,
 }
 
 pub struct Question {
@@ -146,11 +148,22 @@ pub struct Location {
     pub scope: String,
 }
 
-/// What was found, or why the server couldn't tell.
-pub type Answer = Result<Vec<Location>, String>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+    Definition(Vec<Location>),
+    Uses(Vec<Location>),
+    /// Some of the uses again, with the scope they are in
+    Scopes(Vec<Location>),
+    Hover(String),
+    /// The lines with a text, see `search.rs`
+    Lines(Vec<Location>),
+}
 
-/// The language servers of a worktree. Each starts with the first question to
-/// it, and runs until stage-rs exits.
+/// What was found, or why the server couldn't tell.
+pub type Answer = Result<Found, String>;
+
+/// The language servers of a worktree. Each starts when a file in its language
+/// is read, and runs until stage-rs exits.
 pub struct Lsp {
     root: PathBuf,
     servers: HashMap<&'static str, Sender<(u64, Question)>>,
@@ -172,6 +185,19 @@ impl Lsp {
         }
     }
 
+    /// Whether there is nothing to start for this file: its server was started
+    /// before, or there is none.
+    pub fn is_started(&self, file: &Path) -> bool {
+        server_for(file).is_none_or(|(server, _)| self.servers.contains_key(server.command))
+    }
+
+    /// Do other slow work in the background. It counts as the last question.
+    pub fn run(&mut self, work: impl FnOnce() -> Found + Send + 'static) {
+        self.last_id += 1;
+        let (id, answers) = (self.last_id, self.sender.clone());
+        std::thread::spawn(move || answers.send((id, Ok(work()))));
+    }
+
     pub fn ask(&mut self, question: Question) {
         let Some((server, _)) = server_for(&question.file) else {
             return;
@@ -185,9 +211,18 @@ impl Lsp {
                 Err(unsent) => question = unsent.0,
             }
         }
+        self.start(&question.1.file, question.1.files.clone());
+        let _ = self.servers[server.command].send(question);
+    }
+
+    /// Start the server for a file. If that fails, the first question tells.
+    pub fn start(&mut self, file: &Path, files: Vec<PathBuf>) {
+        let Some((server, _)) = server_for(file) else {
+            return;
+        };
         let (sender, questions) = channel();
         let (root, answers) = (self.root.clone(), self.sender.clone());
-        std::thread::spawn(move || serve(server, &root, question, questions, &answers));
+        std::thread::spawn(move || serve(server, &root, &files, &questions, &answers));
         self.servers.insert(server.command, sender);
     }
 
@@ -207,20 +242,24 @@ impl Lsp {
 fn serve(
     server: &Server,
     root: &Path,
-    first: (u64, Question),
-    questions: Receiver<(u64, Question)>,
+    files: &[PathBuf],
+    questions: &Receiver<(u64, Question)>,
     answers: &Sender<(u64, Answer)>,
 ) {
     let send = |id, answer| {
         let _ = answers.send((id, answer));
     };
-    let mut client = match Client::start(server, root, &first.1.files, questions) {
+    let mut client = match Client::start(server, root, files, questions) {
         Ok(client) => client,
-        Err(e) => return send(first.0, Err(e.to_string())),
+        Err(e) => {
+            if let Ok((id, _)) = questions.recv() {
+                send(id, Err(e.to_string()));
+            }
+            return;
+        }
     };
     let mut started = client.initialize(root);
-    let mut next = Some(first);
-    while let Some((id, question)) = next {
+    while let Some((id, question)) = client.next_question() {
         let answered = std::mem::replace(&mut started, Ok(()))
             .and_then(|()| client.answer(&question, &|answer| send(id, answer)));
         if let Err(e) = answered {
@@ -229,19 +268,17 @@ fn serve(
             let id = client.newer.take().map_or(id, |(id, _)| id);
             return send(id, Err(e.to_string()));
         }
-        let newer = client.newer.take();
-        next = newer.or_else(|| client.questions.recv().ok());
     }
 }
 
 // ── The protocol ─────────────────────────────────────────────────────────────
 
-struct Client {
+struct Client<'a> {
     name: &'static str,
     process: Child,
     stdin: ChildStdin,
     messages: Receiver<Value>,
-    questions: Receiver<(u64, Question)>,
+    questions: &'a Receiver<(u64, Question)>,
     /// A question that arrived while another one was being answered
     newer: Option<(u64, Question)>,
     last_id: u64,
@@ -254,19 +291,19 @@ struct Client {
     read: HashSet<PathBuf>,
 }
 
-impl Drop for Client {
+impl Drop for Client<'_> {
     fn drop(&mut self) {
         let _ = self.process.kill();
         let _ = self.process.wait();
     }
 }
 
-impl Client {
+impl<'a> Client<'a> {
     fn start(
         server: &Server,
         root: &Path,
         files: &[PathBuf],
-        questions: Receiver<(u64, Question)>,
+        questions: &'a Receiver<(u64, Question)>,
     ) -> Result<Self> {
         let name = server.command;
         let seen = change_times(files);
@@ -321,10 +358,18 @@ impl Client {
                     "experimental": { "serverStatusNotification": true },
                     "textDocument": {
                         "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
+                        "hover": { "contentFormat": ["plaintext"] },
                     },
                 },
-                // rust-analyzer would build the project to look for errors
-                "initializationOptions": { "checkOnSave": false },
+                // rust-analyzer would build the project to look for errors, and
+                // tell the size of everything
+                "initializationOptions": {
+                    "checkOnSave": false,
+                    "hover": {
+                        "memoryLayout": { "enable": false },
+                        "dropGlue": { "enable": false },
+                    },
+                },
             }),
         )?;
         if self.reply(request, ANSWER_TIMEOUT)?.is_none() {
@@ -341,6 +386,7 @@ impl Client {
             let reply = self.look_up(question)?;
             let error = &reply["error"];
             let mut found = locations(&reply["result"]);
+            let text = hover_text(&reply["result"]["contents"]);
             let is_references = question.lookup == Lookup::References;
             if is_references && self.name == "clangd" {
                 let has_time = started.elapsed() < ANSWER_TIMEOUT;
@@ -351,23 +397,27 @@ impl Client {
             }
             let wait = if error["code"] == CONTENT_MODIFIED {
                 true
-            } else if found.is_empty() {
+            } else if found.is_empty() && text.is_empty() {
                 // Nothing means little while the server still reads the project
                 self.is_loading()
             } else {
                 // rust-analyzer tells what it has found so far
-                is_references && self.ready == Some(false)
+                question.lookup != Lookup::Definition && self.ready == Some(false)
             };
             if !wait || self.has_newer_question() {
                 if let Some(message) = error["message"].as_str() {
                     send(Err(format!("{}: {message}", self.name)));
                     return Ok(());
                 }
-                send(Ok(found.clone()));
-                return match question.lookup {
-                    Lookup::Definition => Ok(()),
-                    Lookup::References => self.find_scopes(&found, send),
-                };
+                match question.lookup {
+                    Lookup::Definition => send(Ok(Found::Definition(found))),
+                    Lookup::Hover => send(Ok(Found::Hover(text))),
+                    Lookup::References => {
+                        send(Ok(Found::Uses(found.clone())));
+                        self.find_scopes(&found, send)?;
+                    }
+                }
+                return Ok(());
             }
             std::thread::sleep(PAUSE);
         }
@@ -380,6 +430,7 @@ impl Client {
         let method = match question.lookup {
             Lookup::Definition => "textDocument/definition",
             Lookup::References => "textDocument/references",
+            Lookup::Hover => "textDocument/hover",
         };
         let request = self.request(
             method,
@@ -419,7 +470,7 @@ impl Client {
                 scope: scope(symbols, at.line),
                 ..at.clone()
             });
-            send(Ok(uses.collect()));
+            send(Ok(Found::Scopes(uses.collect())));
         })?;
         Ok(())
     }
@@ -456,6 +507,22 @@ impl Client {
                 self.close(file)?;
                 self.read.insert(file.clone());
                 done(file, &reply["result"]);
+            }
+        }
+    }
+
+    /// Wait for a question. None when stage-rs exits.
+    fn next_question(&mut self) -> Option<(u64, Question)> {
+        loop {
+            if self.newer.is_some() {
+                return self.newer.take();
+            }
+            match self.questions.recv_timeout(PAUSE) {
+                Ok(question) => return Some(question),
+                Err(RecvTimeoutError::Disconnected) => return None,
+                // The server has questions too, and may read the project only
+                // after an answer. If it stopped, the next question tells.
+                Err(RecvTimeoutError::Timeout) => drop(self.next_reply(Duration::ZERO)),
             }
         }
     }
@@ -649,6 +716,19 @@ fn locations(result: &Value) -> Vec<Location> {
     }
 }
 
+/// Servers describe a name with a text, an object that holds one, or a list of
+/// either.
+fn hover_text(contents: &Value) -> String {
+    match contents {
+        Value::Array(parts) => {
+            let parts: Vec<String> = parts.iter().map(hover_text).collect();
+            parts.join("\n\n")
+        }
+        Value::String(text) => text.clone(),
+        other => other["value"].as_str().unwrap_or_default().to_string(),
+    }
+}
+
 fn mentions(file: &Path, name: &str) -> bool {
     let is_other = |c: char| !c.is_alphanumeric() && c != '_';
     git::read_text(file).is_ok_and(|text| text.split(is_other).any(|word| word == name))
@@ -766,6 +846,9 @@ mod tests {
             body=$(head -c "${size%?}")
             printf '%s\n' "$body" >> sent
             case $body in
+                *'"initialized"'*)
+                    say '{"id":"w","method":"client/registerCapability"}'
+                    continue ;;
                 *'"id":'*'"method":'*) n=$((n + 1)) ;;
                 *) continue ;;
             esac
@@ -783,6 +866,7 @@ mod tests {
             5)  say '{"id":5,"result":[{"name":"f","kind":12,
                     "range":{"start":{"line":2},"end":{"line":3}}}]}' ;;
             6)  say '{"id":6,"result":{"uri":"file:///z.rs","range":{"start":{"line":0}}}}' ;;
+            7)  say '{"id":7,"result":{"contents":{"kind":"plaintext","value":"fn b()\n\nDocs"}}}' ;;
             esac
         done"#;
     /// Answers one request after the other, and keeps what it receives.
@@ -821,15 +905,27 @@ mod tests {
         let (ask, questions) = channel();
         let (sender, answers) = channel();
         std::thread::scope(|threads| {
-            let first = (1, question(Lookup::References, root.path()));
-            threads.spawn(|| serve(&FAKE, root.path(), first, questions, &sender));
+            let (folder, files, sender) = (root.path(), [file.clone()], &sender);
+            threads.spawn(move || serve(&FAKE, folder, &files, &questions, sender));
+            // Started early, it can ask something before there is a question
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let is_answered = || {
+                let sent = std::fs::read_to_string(root.path().join("sent"));
+                sent.is_ok_and(|sent| sent.contains(r#""id":"w""#))
+            };
+            while !is_answered() && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert!(is_answered());
+            ask.send((1, question(Lookup::References, root.path())))
+                .unwrap();
 
             // First the uses, then the scopes of those in the project
             let library = location(Path::new("/x y.rs"), 5, "");
             let found = vec![library, location(&file, 3, "")];
-            assert_eq!(answers.recv().unwrap(), (1, Ok(found)));
+            assert_eq!(answers.recv().unwrap(), (1, Ok(Found::Uses(found))));
             let scopes = vec![location(&file, 3, "f")];
-            assert_eq!(answers.recv().unwrap(), (1, Ok(scopes)));
+            assert_eq!(answers.recv().unwrap(), (1, Ok(Found::Scopes(scopes))));
 
             // The agent changes a file before the next question
             let later = SystemTime::now() + Duration::from_secs(5);
@@ -838,7 +934,14 @@ mod tests {
             ask.send((2, question(Lookup::Definition, root.path())))
                 .unwrap();
             let definition = vec![location(Path::new("/z.rs"), 1, "")];
-            assert_eq!(answers.recv().unwrap(), (2, Ok(definition)));
+            assert_eq!(
+                answers.recv().unwrap(),
+                (2, Ok(Found::Definition(definition)))
+            );
+
+            ask.send((3, question(Lookup::Hover, root.path()))).unwrap();
+            let text = Found::Hover("fn b()\n\nDocs".into());
+            assert_eq!(answers.recv().unwrap(), (3, Ok(text)));
             drop(ask);
         });
 
@@ -876,7 +979,8 @@ mod tests {
             file("other.cpp", "f2(); my_f();"),
             file("notes.txt", "f"),
         ];
-        let mut client = Client::start(&FAKE, root.path(), &files, channel().1).unwrap();
+        let (_ask, questions) = channel();
+        let mut client = Client::start(&FAKE, root.path(), &files, &questions).unwrap();
         let mut uses = vec![location(&found, 1, "")];
         assert!(client.read_mentions("f", &uses).unwrap());
         assert_eq!(client.read, HashSet::from([missed.clone()]));
@@ -889,6 +993,14 @@ mod tests {
         uses.push(location(&root.path().join("deleted.cpp"), 1, ""));
         client.drop_old_uses("f", &mut uses);
         assert_eq!(uses, [location(&found, 1, "")]);
+    }
+
+    #[test]
+    fn test_hover_text() {
+        let part = json!({ "language": "c", "value": "int f()" });
+        assert_eq!(hover_text(&json!([part, "Docs"])), "int f()\n\nDocs");
+        assert_eq!(hover_text(&part), "int f()");
+        assert_eq!(hover_text(&Value::Null), "");
     }
 
     #[test]
@@ -919,9 +1031,11 @@ mod tests {
                 languages: &[],
                 keywords: "",
             };
-            let first = (1, question(Lookup::Definition, root.path()));
+            let (ask, questions) = channel();
+            ask.send((1, question(Lookup::Definition, root.path())))
+                .unwrap();
             let (sender, answers) = channel();
-            serve(&server, root.path(), first, channel().1, &sender);
+            serve(&server, root.path(), &[], &questions, &sender);
             answers.recv().unwrap().1.unwrap_err()
         };
         assert_eq!(error("no-such-server"), "no-such-server is not installed");
@@ -937,9 +1051,10 @@ mod tests {
         };
         let ask = || question(Lookup::Definition, root.path());
         let (questions, waiting) = channel();
+        questions.send((1, ask())).unwrap();
         questions.send((2, ask())).unwrap();
         let (sender, answers) = channel();
-        serve(&server, root.path(), (1, ask()), waiting, &sender);
+        serve(&server, root.path(), &[], &waiting, &sender);
         assert_eq!(answers.recv().unwrap().0, 2);
     }
 }

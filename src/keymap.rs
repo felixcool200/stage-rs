@@ -16,6 +16,7 @@ pub enum InputContext {
     CommentList,
     PromptHistory,
     References,
+    Hover,
 }
 
 /// A key combination (code + modifiers).
@@ -171,6 +172,12 @@ static DIFF_VIEW: &[Binding] = &[
         show_in_hint: true,
     },
     Binding {
+        keys: &[KeyBind::plain(Char('k'))],
+        label: "hover",
+        message: Hover,
+        show_in_hint: true,
+    },
+    Binding {
         keys: &[KeyBind::plain(Char('y'))],
         label: "copy",
         message: CopyLines,
@@ -322,6 +329,31 @@ static REFERENCES: &[Binding] = &[
     },
 ];
 
+static HOVER: &[Binding] = &[
+    Binding {
+        keys: &[KeyBind::plain(Up)],
+        label: "scroll",
+        message: MoveUp,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[KeyBind::plain(Down)],
+        label: "scroll",
+        message: MoveDown,
+        show_in_hint: true,
+    },
+    Binding {
+        keys: &[
+            KeyBind::plain(Esc),
+            KeyBind::plain(Char('q')),
+            KeyBind::plain(Char('k')),
+        ],
+        label: "close",
+        message: CloseOverlay,
+        show_in_hint: true,
+    },
+];
+
 static COMMENT_LIST: &[Binding] = &[
     Binding {
         keys: &[KeyBind::plain(Down)],
@@ -416,6 +448,7 @@ fn bindings_for(ctx: InputContext) -> &'static [Binding] {
         InputContext::CommentList => COMMENT_LIST,
         InputContext::PromptHistory => PROMPT_HISTORY,
         InputContext::References => REFERENCES,
+        InputContext::Hover => HOVER,
     }
 }
 
@@ -497,6 +530,7 @@ mod tests {
         InputContext::CommentList,
         InputContext::PromptHistory,
         InputContext::References,
+        InputContext::Hover,
     ];
 
     // ── Global keys ──
@@ -624,6 +658,7 @@ mod tests {
             (KeyCode::Char('N'), shift, "PrevChange"),
             (KeyCode::Char('d'), plain, "GoToDefinition"),
             (KeyCode::Char('r'), plain, "FindReferences"),
+            (KeyCode::Char('k'), plain, "Hover"),
             (KeyCode::Char('y'), plain, "CopyLines"),
             (KeyCode::Enter, plain, "WriteComment"),
         ];
@@ -663,6 +698,7 @@ mod tests {
             InputContext::CommentList,
             InputContext::PromptHistory,
             InputContext::References,
+            InputContext::Hover,
         ] {
             for code in [KeyCode::Esc, KeyCode::Char('q')] {
                 assert!(

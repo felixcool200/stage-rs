@@ -6,6 +6,7 @@ mod keymap;
 mod lsp;
 mod overlays;
 mod review;
+mod search;
 mod syntax;
 mod text_input;
 mod theme;
@@ -108,16 +109,16 @@ fn print_review(wait: bool) -> Result<()> {
 fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
     loop {
         // Update viewport height for scroll centering
-        let term_height = terminal.size()?.height as usize;
-        app.term_height = term_height;
+        app.term_size = terminal.size()?;
         if let Some(ds) = &mut app.diff_state {
-            // body height = term_height - header(1) - footer(1), each diff panel has 2 border rows
-            ds.set_viewport_height(term_height.saturating_sub(4));
+            // body height = terminal height - header(1) - footer(1), each diff panel has 2 border rows
+            ds.set_viewport_height(app.term_size.height.saturating_sub(4).into());
         }
         if let Some((file, line)) = app.pending_editor.take() {
             app.status_message = open_editor(terminal, app.repo.workdir(), &file, line)?;
         }
         app.check_lookup(Duration::ZERO)?;
+        app.start_server();
         // Drawing is slower than handling a key, so when a key is held down,
         // catch up before drawing again
         if !crossterm::event::poll(Duration::ZERO)? {

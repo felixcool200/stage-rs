@@ -12,7 +12,7 @@ use ratatui::Frame;
 use std::collections::HashMap;
 use std::path::Path;
 
-/// A line that uses the name.
+/// A line that uses a name, or has the text that was searched for.
 pub struct Reference {
     pub path: String,
     pub line: usize,
@@ -23,7 +23,8 @@ pub struct Reference {
 }
 
 pub struct ReferencesState {
-    pub name: String,
+    /// Such as "uses of parse"
+    pub what: String,
     pub entries: Vec<Reference>,
     /// The lines of each file in `entries`, by path
     pub files: HashMap<String, Vec<String>>,
@@ -31,7 +32,7 @@ pub struct ReferencesState {
 }
 
 impl ReferencesState {
-    pub fn new(name: String, entries: Vec<Reference>, root: &Path) -> Self {
+    pub fn new(what: String, entries: Vec<Reference>, root: &Path) -> Self {
         let mut files = HashMap::new();
         for path in entries.iter().map(|r| &r.path) {
             if !files.contains_key(path) {
@@ -39,7 +40,7 @@ impl ReferencesState {
             }
         }
         Self {
-            name,
+            what,
             entries,
             files,
             selected: 0,
@@ -110,7 +111,7 @@ pub fn render(
                     Style::default().fg(theme.fg),
                 ),
                 Span::styled(
-                    text.map_or("", |t| t.trim()),
+                    text.map_or("", |t| visible_columns(t.trim(), 0, area.width)),
                     Style::default().fg(theme.fg_dim),
                 ),
             ]))
@@ -119,9 +120,9 @@ pub fn render(
 
     let block = Block::default()
         .title(format!(
-            " {} uses of {} (yellow: in a changed file) ",
+            " {} {} (yellow: in a changed file) ",
             state.entries.len(),
-            state.name
+            state.what
         ))
         .title_bottom(keymap::hint_line(InputContext::References, theme))
         .borders(Borders::ALL)
@@ -200,7 +201,7 @@ mod tests {
         };
         let lines = (1..=50).map(|n| format!("call_{n}();")).collect();
         let mut state = ReferencesState {
-            name: "f".into(),
+            what: "uses of f".into(),
             entries: vec![entry(1, ""), entry(25, "impl A › run"), entry(50, "last")],
             files: HashMap::from([("a.rs".into(), lines)]),
             selected: 0,

@@ -1,8 +1,9 @@
 use crate::review::Comment;
 use crate::text_input::TextInput;
 use crate::theme::Theme;
+use crate::ui::rect_away_from;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::Position;
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
@@ -106,15 +107,7 @@ fn wrap(input: &TextInput, width: usize) -> (Vec<String>, usize, usize) {
 /// Draw the text box over the diff, away from the selected lines.
 /// `selection_row` is the screen row of the last selected line.
 pub fn render(draft: &CommentDraft, selection_row: u16, theme: &Theme, frame: &mut Frame) {
-    let screen = frame.area();
-    let height = HEIGHT.min(screen.height);
-    let bottom = screen.height.saturating_sub(height + 1); // +1 for the footer
-    let area = Rect {
-        y: if selection_row >= bottom { 1 } else { bottom },
-        height,
-        ..screen
-    }
-    .intersection(screen);
+    let area = rect_away_from(selection_row, HEIGHT, frame.area());
     frame.render_widget(Clear, area);
 
     let block = Block::default()

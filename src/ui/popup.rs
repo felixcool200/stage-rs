@@ -16,12 +16,12 @@ pub fn render(app: &App, frame: &mut Frame) {
         return;
     }
 
+    // Screen row of the selection: below the header and the panel border
+    let row = app.diff_state.as_ref().map_or(0, |ds| {
+        ds.selection.rows().end.saturating_sub(ds.scroll) + 1
+    }) as u16;
     if let Some(draft) = &app.draft {
-        // Screen row of the selection: below the header and the panel border
-        let row = app.diff_state.as_ref().map_or(0, |ds| {
-            ds.selection.rows().end.saturating_sub(ds.scroll) + 1
-        });
-        crate::overlays::comment_draft::render(draft, row as u16, theme, frame);
+        crate::overlays::comment_draft::render(draft, row, theme, frame);
         return;
     }
 
@@ -32,6 +32,12 @@ pub fn render(app: &App, frame: &mut Frame) {
         }
         Overlay::References(state) => {
             crate::overlays::references::render(state, &app.highlighter, theme, frame);
+        }
+        Overlay::Hover(state) => {
+            crate::overlays::hover::render(state, row, theme, frame);
+        }
+        Overlay::Search(query) => {
+            crate::overlays::search_prompt::render(query, theme, frame);
         }
         Overlay::CommentList { selected } => {
             crate::overlays::comment_list::render(&app.comments, *selected, theme, frame);

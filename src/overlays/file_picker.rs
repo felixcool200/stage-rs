@@ -1,12 +1,12 @@
+use crate::text_input::edit_query;
 use crate::theme::Theme;
-use crate::ui::{centered_rect, render_list};
+use crate::ui::{centered_rect, render_list, render_query};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
-use ratatui::layout::{Constraint, Layout, Position};
+use ratatui::layout::{Constraint, Layout};
 use ratatui::style::Style;
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, ListItem, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, ListItem};
 use ratatui::Frame;
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -27,6 +27,7 @@ pub struct FilePickerState {
 pub enum PickerAction {
     Continue,
     Open(String),
+    Search(String),
     Cancel,
 }
 
@@ -68,19 +69,14 @@ impl FilePickerState {
     }
 
     pub fn handle_event(&mut self, event: &Event) -> PickerAction {
-        let key = match event {
-            Event::Key(key) => key,
-            Event::Paste(text) => {
-                // Not the line break after a copied path
-                self.query.extend(text.chars().filter(|c| !c.is_control()));
-                self.search();
-                return PickerAction::Continue;
-            }
-            _ => return PickerAction::Continue,
-        };
-        if key.kind != KeyEventKind::Press {
+        if edit_query(&mut self.query, event) {
+            self.search();
             return PickerAction::Continue;
         }
+        let key = match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => key,
+            _ => return PickerAction::Continue,
+        };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => return PickerAction::Cancel,
@@ -94,14 +90,6 @@ impl FilePickerState {
             KeyCode::Down => {
                 let last = self.matches.len().saturating_sub(1);
                 self.selected = (self.selected + 1).min(last);
-            }
-            KeyCode::Backspace => {
-                self.query.pop();
-                self.search();
-            }
-            KeyCode::Char(ch) if !ctrl => {
-                self.query.push(ch);
-                self.search();
             }
             _ => {}
         }
@@ -127,15 +115,7 @@ pub fn render(state: &FilePickerState, theme: &Theme, frame: &mut Frame) {
     let [query_area, list_area] =
         Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(inner);
 
-    let query = Line::from(vec![
-        Span::styled("/ ", Style::default().fg(theme.yellow)),
-        Span::styled(state.query.as_str(), Style::default().fg(theme.fg)),
-    ]);
-    let cursor_x = query_area.x + query.width() as u16;
-    frame.render_widget(Paragraph::new(query), query_area);
-    if cursor_x < query_area.right() {
-        frame.set_cursor_position(Position::new(cursor_x, query_area.y));
-    }
+    render_query(&state.query, theme, frame, query_area);
 
     // Only build the rows on screen: a repository can have very many files
     let height = list_area.height as usize;

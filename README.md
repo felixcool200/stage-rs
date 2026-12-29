@@ -14,7 +14,8 @@ stage-rs is made for watching an AI agent work: the agent stages, commits, and r
 - **Side-by-side diff view** with syntax highlighting, for staged, unstaged, and untracked files. Renamed files are compared with their old version
 - **Auto-refresh** every 2 seconds — the selection follows the file you're looking at as it moves between sections
 - **Review commits** — open one from the git log to read and comment on it like any other change
-- **Go to definition** (`d`) and **references** (`r`) in Rust, Python, and C/C++. Comment on what you find there, and go back with `Esc`
+- **Go to definition** (`d`), **references** (`r`), and **hover** (`k`) in Rust, Python, and C/C++. Comment on what you find there, and go back with `Esc`
+- **Search in all files** with `Space` `/`, in any language
 - **Git blame** annotations inline with diffs
 - **Find any file** with `/`, changed or not, with the same fuzzy search as Helix
 - **Context-sensitive commands** via Space (which-key style popup)
@@ -48,12 +49,14 @@ In the file list, `↑`/`↓` chooses a file and `Enter`, `→`, or `n` goes to 
 | `y` | Copy the line, or the selected lines, with the file and line numbers, such as to ask a colleague |
 | `d` | Go to a definition, also in a library |
 | `r` | List the uses of a name in the repository |
+| `k` | Show the type and documentation of a name |
 | `n`/`N` | Next or previous change, on through the other files |
 | `Esc`/`q` | One step back: drop the selection, return from a definition or a use, go to the file list. In the file list, leave a commit |
 | `←` | Straight to the file list |
 | `Shift+←`/`→` | Scroll sideways |
 | `o` | Open `$EDITOR` at the line. When you quit it, the review is as you left it |
 | `/` | Find a file, also one without changes, to read or comment on it |
+| `Space` `/` | Search for a text in the repository's files |
 | `Space` | Menu |
 | `Space` `q`, `Ctrl+C` | Quit |
 
@@ -75,11 +78,13 @@ Text is copied with `wl-copy`, `xclip`, or `xsel`. Over SSH, or if none of them 
 
 ### Looking things up
 
-Press `d` to go to the definition of a name on the line, or `r` to see where it is used, such as to check that every caller was updated. The list shows which function each use is in, and the code around the selected one. With several names on the line, each gets a letter to press.
+Press `k` to read the type and documentation of a name on the line, `d` to go to its definition, or `r` to see where it is used, such as to check that every caller was updated. The list shows which function each use is in, and the code around the selected one. With several names on the line, each gets a letter to press.
 
 Where you arrive you can comment, or look up the next name. `Esc` takes you back, one step at a time. From a use, that is the list, so you can go through all of them.
 
-This uses the language's own server, which has to be installed: `rust-analyzer`, `pyright-langserver`, or `clangd`. It starts the first time you look something up, and that time it has to read the project first, which can take a while in a large one. In a large C/C++ project, the list of uses can be incomplete if reading the files that mention the name takes more than a minute. It then runs until you quit stage-rs. Language servers can write their own files in the project, such as `target/` or `.clangd/`, as they do with an editor.
+`Space` `/` finds a text in every file of the repository, new ones included, such as to see whether something exists already, or where a setting is used. The results are a list like that of the uses. Capitals only matter if you type them. It shows up to 1000 lines, and skips binary files and those over 20 MB.
+
+The other keys use the language's own server, which has to be installed: `rust-analyzer`, `pyright-langserver`, or `clangd`. It starts when you go to a change in its language, and has to read the project before it can answer, which can take a while in a large one. It can use a lot of memory: rust-analyzer takes 900 MB for stage-rs itself. In a large C/C++ project, the list of uses can be incomplete if reading the files that mention the name takes more than a minute. It then runs until you quit stage-rs. Language servers can write their own files in the project, such as `target/` or `.clangd/`, as they do with an editor.
 
 Only code as it is now can be looked up: not removed lines, and not lines of an old commit that have changed since.
 

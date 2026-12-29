@@ -321,6 +321,12 @@ impl<'a> Client<'a> {
         let mut process = Command::new(name)
             .args(server.args)
             .current_dir(root)
+            // Over what the project sets in `.cargo/config.toml`, see `initialize`
+            .envs([
+                ("RUSTC", "rustc"),
+                ("RUSTC_WRAPPER", ""),
+                ("RUSTC_WORKSPACE_WRAPPER", ""),
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -376,6 +382,9 @@ impl<'a> Client<'a> {
                 // tell the size of everything
                 "initializationOptions": {
                     "checkOnSave": false,
+                    // It would run code that may not have been reviewed yet
+                    "cargo": { "buildScripts": { "enable": false } },
+                    "procMacro": { "enable": false },
                     "hover": {
                         "memoryLayout": { "enable": false },
                         "dropGlue": { "enable": false },
@@ -397,7 +406,8 @@ impl<'a> Client<'a> {
             let reply = self.look_up(question)?;
             let error = &reply["error"];
             let mut found = locations(&reply["result"]);
-            let text = hover_text(&reply["result"]["contents"]);
+            let text = reply["result"]["contents"]["value"].as_str();
+            let text = text.unwrap_or_default().to_string();
             let is_references = question.lookup == Lookup::References;
             if is_references && self.name == "clangd" {
                 let has_time = started.elapsed() < ANSWER_TIMEOUT;
@@ -727,25 +737,6 @@ fn locations(result: &Value) -> Vec<Location> {
     }
 }
 
-/// Servers describe a name with a text in Markdown, an object that holds one, or
-/// a list of either. Code can also be an object with its language.
-fn hover_text(contents: &Value) -> String {
-    match contents {
-        Value::Array(parts) => {
-            let parts: Vec<String> = parts.iter().map(hover_text).collect();
-            parts.join("\n\n")
-        }
-        Value::String(text) => text.clone(),
-        other => {
-            let text = other["value"].as_str().unwrap_or_default();
-            match other["language"].as_str() {
-                Some(language) => format!("```{language}\n{text}\n```"),
-                None => text.to_string(),
-            }
-        }
-    }
-}
-
 fn mentions(file: &Path, name: &str) -> bool {
     let is_other = |c: char| !c.is_alphanumeric() && c != '_';
     git::read_text(file).is_ok_and(|text| text.split(is_other).any(|word| word == name))
@@ -864,6 +855,7 @@ mod tests {
             printf '%s\n' "$body" >> sent
             case $body in
                 *'"initialized"'*)
+                    echo "$RUSTC,${RUSTC_WRAPPER-unset},${RUSTC_WORKSPACE_WRAPPER-unset}" > rustc
                     say '{"id":"w","method":"client/registerCapability"}'
                     continue ;;
                 *'"id":'*'"method":'*) n=$((n + 1)) ;;
@@ -970,6 +962,14 @@ mod tests {
             let messages = messages.filter(|m| m["method"] == method);
             messages.map(|mut m| m["params"].take()).collect()
         };
+        // Nothing of the project may run
+        let options = &sent("initialize")[0]["initializationOptions"];
+        let off = json!({ "enable": false });
+        assert_eq!(options["cargo"]["buildScripts"], off);
+        assert_eq!(options["procMacro"], off);
+        let rustc = std::fs::read_to_string(root.path().join("rustc")).unwrap();
+        assert_eq!(rustc, "rustc,,\n");
+
         let asked = &sent("textDocument/references")[0];
         // Counted in UTF-16: the crab takes two
         assert_eq!(asked["position"], json!({ "line": 0, "character": 4 }));
@@ -1010,19 +1010,6 @@ mod tests {
         uses.push(location(&root.path().join("deleted.cpp"), 1, ""));
         client.drop_old_uses("f", &mut uses);
         assert_eq!(uses, [location(&found, 1, "")]);
-    }
-
-    #[test]
-    fn test_hover_text() {
-        let part = json!({ "language": "c", "value": "int f()" });
-        let code = "```c\nint f()\n```";
-        assert_eq!(
-            hover_text(&json!([part, "Docs"])),
-            format!("{code}\n\nDocs")
-        );
-        let markdown = json!({ "kind": "markdown", "value": code });
-        assert_eq!(hover_text(&markdown), code);
-        assert_eq!(hover_text(&Value::Null), "");
     }
 
     #[test]

@@ -195,16 +195,18 @@ pub fn read_text(file: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Where a line (counted from 0) is after the file changed. For a line that is
-/// gone, this is where it was.
-pub fn follow_line(old: &[String], new: &[String], line: usize) -> usize {
+/// Tells where a line (counted from 0) is after the file changed. For a line
+/// that is gone, this is where it was.
+pub fn follow_lines(old: &[String], new: &[String]) -> impl Fn(usize) -> usize {
     let deadline = Some(Instant::now() + DIFF_TIMEOUT);
     let changes = similar::capture_diff_slices_deadline(Algorithm::Myers, old, new, deadline);
-    let change = changes.iter().find(|c| c.old_range().contains(&line));
-    change.map_or(0, |c| {
-        let offset = line - c.old_range().start;
-        c.new_range().start + offset.min(c.new_range().len().saturating_sub(1))
-    })
+    move |line| {
+        let change = changes.iter().find(|c| c.old_range().contains(&line));
+        change.map_or(0, |c| {
+            let offset = line - c.old_range().start;
+            c.new_range().start + offset.min(c.new_range().len().saturating_sub(1))
+        })
+    }
 }
 
 /// Compute side-by-side diff lines and hunks.
@@ -315,7 +317,7 @@ mod tests {
         let (left, right, _) = compute_diff(&old, &new);
         let lines: Vec<String> = old.lines().map(String::from).collect();
         let new_lines: Vec<String> = new.lines().map(String::from).collect();
-        follow_line(&lines, &new_lines, 10_000);
+        follow_lines(&lines, &new_lines)(10_000);
         // It took minutes in a debug build
         assert!(begun.elapsed() < Duration::from_secs(10));
         for (side, text) in [(left, old), (right, new)] {

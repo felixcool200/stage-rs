@@ -211,7 +211,7 @@ impl DiffState {
         let Some(line) = self.side(removed).get(row).and_then(|l| l.line_no) else {
             return 0;
         };
-        let line = git::follow_line(&texts(self), &texts(newer), line - 1) + 1;
+        let line = git::follow_lines(&texts(self), &texts(newer))(line - 1) + 1;
         let mut rows = newer.side(removed).iter();
         rows.position(|l| l.line_no == Some(line))
             .unwrap_or(newer.left_lines.len().saturating_sub(1))
@@ -486,7 +486,10 @@ impl App {
 
             Message::ViewCommit => self.handle_view_commit()?,
             Message::CloseCommit => {
-                if self.commit.is_some() {
+                // The large-file notice is answered from the file list
+                if self.large_file_skipped.is_some() && !self.trail.is_empty() {
+                    self.handle_back()?;
+                } else if self.commit.is_some() {
                     self.show_files_of(None)?;
                 }
             }
@@ -667,7 +670,7 @@ impl App {
             self.large_file_approved = Some((path.clone(), source));
             self.load_selected_diff()?;
             if let Some((_, line)) = self.large_file_line.take().filter(|(p, _)| *p == path) {
-                self.go_to_line(line, None);
+                self.go_to_row(|ds, row| ds.right_lines[row].line_no == Some(line));
                 self.active_panel = Panel::DiffView;
             }
         }
@@ -1030,11 +1033,17 @@ impl App {
     /// is there already.
     fn jump(&mut self, file: &Path, line: usize, list: Option<ReferencesState>) -> Result<bool> {
         let path = path_in(self.repo.workdir(), file);
-        let at_cursor = self.diff_state.as_ref().and_then(|ds| {
-            let row = ds.right_lines.get(ds.selection.cursor)?;
-            Some((&ds.file_path, row.line_no?))
-        });
-        let is_there = at_cursor == Some((&path, line));
+        // What is shown can be another version, with other code on this line
+        let text = file_line(file, line);
+        let is_wanted = |ds: &DiffState, row: usize| {
+            let line_there = ds.right_lines.get(row).filter(|l| l.line_no == Some(line));
+            line_there.is_some_and(|l| text.as_deref().is_none_or(|text| l.source() == text))
+        };
+        let same_file = self.diff_state.as_ref().filter(|ds| ds.file_path == path);
+        let is_there = self.active_panel == Panel::DiffView
+            && same_file.is_some_and(|ds| is_wanted(ds, ds.selection.cursor));
+        let shown = self.opened_file.is_none().then_some(self.selected_index);
+        let shown = same_file.map(|_| shown);
         if !is_there || list.is_some() {
             self.trail.push(Place {
                 entry: self.selected_file_entry().cloned(),
@@ -1046,30 +1055,21 @@ impl App {
         if is_there {
             return Ok(false);
         }
-        // Prefer the file's changes, unless they are of another version, where
-        // the code is on another line
-        let text = file_line(file, line);
+        // Stay in the version that is shown, or else prefer the file's changes,
+        // unless the code is on another line there
         let entries = self.file_entries.iter().enumerate();
         let entries = entries
             .filter(|(_, e)| e.path == path)
             .map(|(i, _)| Some(i));
-        for entry in entries.chain([None]).collect::<Vec<_>>() {
+        let entries = shown.into_iter().chain(entries).chain([None]);
+        for entry in entries.collect::<Vec<_>>() {
             self.show_file(&path, entry)?;
-            if self.go_to_line(line, text.as_deref()) {
+            if self.go_to_row(is_wanted) {
                 break;
             }
         }
         self.large_file_line = self.large_file_skipped.is_some().then_some((path, line));
         Ok(true)
-    }
-
-    /// Go to a line of the file that is shown. False if it isn't there, or
-    /// isn't the expected `text`.
-    fn go_to_line(&mut self, line: usize, text: Option<&str>) -> bool {
-        self.go_to_row(|ds, row| {
-            let l = &ds.right_lines[row];
-            l.line_no == Some(line) && text.is_none_or(|text| l.source() == text)
-        })
     }
 
     /// Go to the first row that is wanted. False if there is none.
@@ -1236,7 +1236,9 @@ impl App {
                     return Ok(());
                 }
                 // Until then, the list is of what was typed before
-                self.check_lookup(Duration::from_millis(200))?;
+                if self.is_looking_up() {
+                    self.check_lookup(Duration::from_millis(200))?;
+                }
                 if !self.is_looking_up() {
                     self.handle_go_to_reference()?;
                 }
@@ -3004,6 +3006,94 @@ mod tests {
         }
     }
 
+    /// Search, and open the first line that is found.
+    fn open_found(app: &mut App, message: Message, text: &str) {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        app.update(message).unwrap();
+        app.handle_text_event(&Event::Paste(text.into())).unwrap();
+        while app.is_looking_up() {
+            app.check_lookup(Duration::from_secs(1)).unwrap();
+        }
+        let enter = Event::Key(KeyEvent::from(KeyCode::Enter));
+        app.handle_text_event(&enter).unwrap();
+        assert!(!app.is_typing(), "{text} is not found");
+    }
+
+    #[test]
+    fn test_a_found_line_is_opened_in_the_right_version() {
+        let tr = TestRepo::with_initial_commit();
+        tr.add_and_commit("a.rs", "one\ntwo\nthree\n", "add a");
+        tr.add_and_commit("a.rs", "old\ntwo\nthree\n", "change a");
+        tr.write_file("a.rs", "staged\ntwo\nthree\n");
+        tr.stage_all();
+        tr.write_file("a.rs", "staged\ntwo\nlater\n");
+        let mut app = App::new(&tr.path_str()).unwrap();
+        let place = |app: &App| {
+            let ds = app.diff_state.as_ref().unwrap();
+            let line = ds.right_lines[ds.selection.cursor].source().to_string();
+            (ds.source, line, app.active_panel)
+        };
+        use Message::*;
+
+        // It is staged and changed again: stay in the version that is shown
+        for (index, source) in [DiffSource::WorkingTree, DiffSource::Staged]
+            .into_iter()
+            .enumerate()
+        {
+            app.selected_index = index;
+            app.update(AutoRefresh).unwrap();
+            app.load_selected_diff().unwrap();
+            app.active_panel = Panel::DiffView;
+            assert_eq!(place(&app).0, source);
+            open_found(&mut app, SearchThisFile, "two");
+            assert_eq!(place(&app), (source, "two".into(), Panel::DiffView));
+            // The staged version doesn't have this line
+            open_found(&mut app, SearchThisFile, "later");
+            let later = (DiffSource::WorkingTree, "later".into(), Panel::DiffView);
+            assert_eq!(place(&app), later);
+            app.trail.clear();
+        }
+
+        // From the file list, with the cursor on the line that is found
+        app.active_panel = Panel::FileList;
+        open_found(&mut app, OpenSearch, "later");
+        assert_eq!(app.active_panel, Panel::DiffView);
+        update_all(&mut app, &[Back, CloseOverlay]);
+        assert_eq!(app.active_panel, Panel::FileList);
+
+        // The commit has other code on the line that the cursor is on
+        update_all(&mut app, &[OpenGitLog, ViewCommit, SwitchPanel]);
+        assert_eq!(place(&app).1, "old");
+        open_found(&mut app, OpenSearch, "staged");
+        let now = (DiffSource::WorkingTree, "staged".into(), Panel::DiffView);
+        assert_eq!(place(&app), now);
+        update_all(&mut app, &[Back, CloseOverlay]);
+        assert_eq!(place(&app).1, "old");
+    }
+
+    #[test]
+    fn test_back_from_the_notice_about_a_large_file() {
+        let tr = TestRepo::with_initial_commit();
+        let large = "x\n".repeat(LARGE_FILE_THRESHOLD as usize / 2) + "needle\n";
+        tr.add_and_commit("large.txt", &large, "add large");
+        tr.add_and_commit("a.rs", "one\n", "add a");
+        let mut app = App::new(&tr.path_str()).unwrap();
+        use Message::*;
+        update_all(&mut app, &[OpenGitLog, ViewCommit, SwitchPanel]);
+        open_found(&mut app, OpenSearch, "needle");
+        assert!(app.large_file_skipped.is_some());
+
+        // Esc in the file list, where the notice is answered
+        app.update(CloseCommit).unwrap();
+        assert!(matches!(&app.overlay, Overlay::References(_)));
+        assert_eq!(app.diff_state.as_ref().unwrap().file_path, "a.rs");
+        assert_eq!(app.active_panel, Panel::DiffView);
+        update_all(&mut app, &[CloseOverlay, Back]);
+        assert!(app.commit.is_some());
+        app.update(CloseCommit).unwrap();
+        assert!(app.commit.is_none());
+    }
+
     #[test]
     fn test_hover() {
         let tr = TestRepo::with_initial_commit();
@@ -3026,8 +3116,8 @@ mod tests {
         assert_eq!(scroll(&app), Some(0), "all of it is in view");
         app.update(CloseOverlay).unwrap();
 
-        // The box is half of the 24 rows, with 10 for the text
-        hover(&mut app, "x\n".repeat(12));
+        // The box takes 11 of the 24 rows, with 9 for the text
+        hover(&mut app, "x\n".repeat(11));
         update_all(&mut app, &[MoveDown, MoveDown, MoveDown, MoveUp]);
         assert_eq!(scroll(&app), Some(1));
         app.update(CloseOverlay).unwrap();

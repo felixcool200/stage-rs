@@ -30,7 +30,8 @@ impl HoverState {
     pub fn layout(&self, screen: Size) -> (u16, usize) {
         let lines = self.lines.iter().map(|line| Line::raw(&line.text));
         let rows = paragraph(lines.collect()).line_count(screen.width.saturating_sub(2));
-        let most = usize::from(screen.height / 2).saturating_sub(2);
+        // With more, a line in the middle of the screen would be covered
+        let most = usize::from(screen.height.saturating_sub(2) / 2).saturating_sub(2);
         let shown = rows.min(most);
         (shown as u16 + 2, rows - shown)
     }
@@ -72,6 +73,7 @@ pub fn render(
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
     use ratatui::Terminal;
     use std::collections::HashSet;
 
@@ -92,18 +94,33 @@ mod tests {
             rows.collect::<Vec<_>>()
         };
         let first = shown(0);
-        assert_eq!(first.len(), 8, "half of the screen, with the borders");
+        assert_eq!(first.len(), 7, "half of the screen, with the borders");
         assert_eq!(first[..2], ["fn f()", ""]);
         assert!(first[2].starts_with("wide"), "one empty line: {first:?}");
 
         let (_, last) = HoverState::new("f".into(), &text).layout(Size::new(30, 20));
-        assert_eq!(shown(last)[7], "line 20");
+        assert_eq!(shown(last)[6], "line 20");
         // The terminal can have become larger since
         assert_eq!(shown(last + 5), shown(last));
         assert_eq!(
             HoverState::new("x".into(), "int").layout(Size::new(30, 20)),
             (3, 0)
         );
+    }
+
+    #[test]
+    fn test_the_line_it_is_about_stays_in_view() {
+        let hover = HoverState::new("f".into(), &"x\n".repeat(100));
+        for height in 6..=60 {
+            let screen = Rect::new(0, 0, 80, height);
+            let (box_height, _) = hover.layout(screen.as_size());
+            // Below the header and the border, and above the border and the footer
+            for row in 2..height - 2 {
+                let area = rect_away_from(row, box_height, screen);
+                let covered = area.y..area.bottom();
+                assert!(!covered.contains(&row), "row {row} of {height}");
+            }
+        }
     }
 
     #[test]

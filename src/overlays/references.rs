@@ -85,8 +85,9 @@ impl ReferencesState {
             if now == *lines {
                 continue;
             }
+            let follow = git::follow_lines(lines, &now);
             for entry in self.entries.iter_mut().filter(|r| r.path == *path) {
-                entry.line = git::follow_line(lines, &now, entry.line - 1) + 1;
+                entry.line = follow(entry.line - 1) + 1;
             }
             *lines = now;
         }

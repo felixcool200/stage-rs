@@ -43,7 +43,8 @@ fn find_in(files: &[PathBuf], query: &str, is_old: &dyn Fn() -> bool) -> Vec<Loc
             break;
         }
         let is_readable = |m: std::fs::Metadata| m.is_file() && m.len() <= MAX_SIZE;
-        if !std::fs::metadata(file).is_ok_and(is_readable) {
+        // Not links: what is shown of those is the path they lead to
+        if !std::fs::symlink_metadata(file).is_ok_and(is_readable) {
             continue;
         }
         // Binary files have nothing to show
@@ -100,6 +101,10 @@ mod tests {
         assert!(lines(&files, " ").is_empty());
         assert!(lines(&[], "max").is_empty());
         assert!(find(&files, "max", &|| true).is_empty(), "stopped");
+
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("a.rs", &link).unwrap();
+        assert!(lines(&[link], "max").is_empty());
 
         files.push(file("many", "max\n".repeat(MAX_FOUND).as_bytes()));
         let found = lines(&files, "max");
